@@ -401,8 +401,10 @@ public class XiaomiHealthService extends AbstractXiaomiService {
         LOG.debug("Got goal notification config");
 
         final GBDeviceEventUpdatePreferences eventUpdatePreferences = new GBDeviceEventUpdatePreferences()
-                .withPreference(XiaomiPreferences.FEAT_GOAL_NOTIFICATION, true)
-                .withPreference(DeviceSettingsPreferenceConst.PREF_USER_FITNESS_GOAL_NOTIFICATION, goalNotification.getEnabled());
+                .withPreference(XiaomiPreferences.FEAT_GOAL_NOTIFICATION, true);
+        if (goalNotification.hasEnabled()) {
+            eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_USER_FITNESS_GOAL_NOTIFICATION, goalNotification.getEnabled());
+        }
 
         getSupport().evaluateGBDeviceEvent(eventUpdatePreferences);
     }
@@ -537,11 +539,14 @@ public class XiaomiHealthService extends AbstractXiaomiService {
                 .withPreference(XiaomiPreferences.FEAT_SPO2_MODE_CHOICE, spo2.getInterval() != 0)
                 .withPreference(XiaomiPreferences.FEAT_SPO2_ALL_DAY, spo2.getAllDayCapable() != 0)
                 .withPreference(DeviceSettingsPreferenceConst.PREF_SPO2_ALL_DAY_MONITORING, spo2.getMode() == Spo2Mode.SPO2_MODE_ALL_DAY)
-                .withPreference(DeviceSettingsPreferenceConst.PREF_SPO2_MONITORING_MODE, String.valueOf(spo2.getMode().getNumber()))
-                .withPreference(
-                        DeviceSettingsPreferenceConst.PREF_SPO2_LOW_ALERT_THRESHOLD,
-                        String.valueOf(spo2.getAlarmLow().getAlarmLowEnabled() ? spo2.getAlarmLow().getAlarmLowThreshold() : 0)
-                );
+                .withPreference(DeviceSettingsPreferenceConst.PREF_SPO2_MONITORING_MODE, String.valueOf(spo2.getMode().getNumber()));
+
+        if (spo2.hasAlarmLow()) {
+            eventUpdatePreferences.withPreference(
+                    DeviceSettingsPreferenceConst.PREF_SPO2_LOW_ALERT_THRESHOLD,
+                    String.valueOf(spo2.getAlarmLow().getAlarmLowEnabled() ? spo2.getAlarmLow().getAlarmLowThreshold() : 0)
+            );
+        }
 
         getSupport().evaluateGBDeviceEvent(eventUpdatePreferences);
     }
@@ -588,18 +593,26 @@ public class XiaomiHealthService extends AbstractXiaomiService {
         LOG.debug("Got heart rate config");
 
         final GBDeviceEventUpdatePreferences eventUpdatePreferences = new GBDeviceEventUpdatePreferences();
-        if (heartRate.getDisabled()) {
+
+        if (heartRate.hasDisabled() && heartRate.getDisabled()) {
             eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_HEARTRATE_MEASUREMENT_INTERVAL, "0");
-        } else if (heartRate.getInterval() == 0) {
-            // smart
-            eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_HEARTRATE_MEASUREMENT_INTERVAL, "-1");
-        } else {
-            // the band reports the interval in minutes, the preference holds seconds
-            eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_HEARTRATE_MEASUREMENT_INTERVAL, String.valueOf(heartRate.getInterval() * 60));
+        } else if (heartRate.hasInterval()) {
+            if (heartRate.getInterval() == 0) {
+                // smart
+                eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_HEARTRATE_MEASUREMENT_INTERVAL, "-1");
+            } else {
+                // the band reports the interval in minutes, the preference holds seconds
+                eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_HEARTRATE_MEASUREMENT_INTERVAL, String.valueOf(heartRate.getInterval() * 60));
+            }
         }
 
-        eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_HEARTRATE_USE_FOR_SLEEP_DETECTION, heartRate.getAdvancedMonitoring().getEnabled());
-        eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_HEARTRATE_SLEEP_BREATHING_QUALITY_MONITORING, heartRate.getBreathingScore() == 1);
+        if (heartRate.hasAdvancedMonitoring() && heartRate.getAdvancedMonitoring().hasEnabled()) {
+            eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_HEARTRATE_USE_FOR_SLEEP_DETECTION, heartRate.getAdvancedMonitoring().getEnabled());
+        }
+
+        if (heartRate.hasBreathingScore()) {
+            eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_HEARTRATE_SLEEP_BREATHING_QUALITY_MONITORING, heartRate.getBreathingScore() == 1);
+        }
 
         // 0 = the watch does not have the toggle, 1 = on, 2 = off
         eventUpdatePreferences.withPreference(XiaomiPreferences.FEAT_IRREGULAR_RHYTHM_ALERT, heartRate.getIrregularRhythmAlert() != 0);
@@ -607,15 +620,19 @@ public class XiaomiHealthService extends AbstractXiaomiService {
         eventUpdatePreferences.withPreference(XiaomiPreferences.FEAT_SLEEP_RESPIRATORY_RATE, heartRate.getSleepRespiratoryRate() != 0);
         eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_HEARTRATE_SLEEP_RESPIRATORY_RATE_MONITORING, heartRate.getSleepRespiratoryRate() == 1);
 
-        eventUpdatePreferences.withPreference(
-                DeviceSettingsPreferenceConst.PREF_HEARTRATE_ALERT_HIGH_THRESHOLD,
-                String.valueOf(heartRate.getAlarmHighEnabled() ? heartRate.getAlarmHighThreshold() : 0)
-        );
+        if (heartRate.hasAlarmHighEnabled() && heartRate.hasAlarmHighThreshold()) {
+            eventUpdatePreferences.withPreference(
+                    DeviceSettingsPreferenceConst.PREF_HEARTRATE_ALERT_HIGH_THRESHOLD,
+                    String.valueOf(heartRate.getAlarmHighEnabled() ? heartRate.getAlarmHighThreshold() : 0)
+            );
+        }
 
-        eventUpdatePreferences.withPreference(
-                DeviceSettingsPreferenceConst.PREF_HEARTRATE_ALERT_LOW_THRESHOLD,
-                String.valueOf(heartRate.getHeartRateAlarmLow().getAlarmLowEnabled() ? heartRate.getHeartRateAlarmLow().getAlarmLowThreshold() : 0)
-        );
+        if (heartRate.hasHeartRateAlarmLow()) {
+            eventUpdatePreferences.withPreference(
+                    DeviceSettingsPreferenceConst.PREF_HEARTRATE_ALERT_LOW_THRESHOLD,
+                    String.valueOf(heartRate.getHeartRateAlarmLow().getAlarmLowEnabled() ? heartRate.getHeartRateAlarmLow().getAlarmLowThreshold() : 0)
+            );
+        }
 
         getSupport().evaluateGBDeviceEvent(eventUpdatePreferences);
     }
@@ -683,19 +700,32 @@ public class XiaomiHealthService extends AbstractXiaomiService {
     private void handleStandingReminderConfig(final StandingReminder standingReminder) {
         LOG.debug("Got standing reminder config");
 
-        final String start = XiaomiPreferences.prefFromHourMin(standingReminder.getStart());
-        final String end = XiaomiPreferences.prefFromHourMin(standingReminder.getEnd());
-        final String dndStart = XiaomiPreferences.prefFromHourMin(standingReminder.getDndStart());
-        final String dndEnd = XiaomiPreferences.prefFromHourMin(standingReminder.getDndEnd());
-
         final GBDeviceEventUpdatePreferences eventUpdatePreferences = new GBDeviceEventUpdatePreferences()
-                .withPreference(XiaomiPreferences.FEAT_INACTIVITY, true)
-                .withPreference(DeviceSettingsPreferenceConst.PREF_INACTIVITY_ENABLE, standingReminder.getEnabled())
-                .withPreference(DeviceSettingsPreferenceConst.PREF_INACTIVITY_START, start)
-                .withPreference(DeviceSettingsPreferenceConst.PREF_INACTIVITY_END, end)
-                .withPreference(DeviceSettingsPreferenceConst.PREF_INACTIVITY_DND, standingReminder.getDnd())
-                .withPreference(DeviceSettingsPreferenceConst.PREF_INACTIVITY_DND_START, dndStart)
-                .withPreference(DeviceSettingsPreferenceConst.PREF_INACTIVITY_DND_END, dndEnd);
+                .withPreference(XiaomiPreferences.FEAT_INACTIVITY, true);
+
+        if (standingReminder.hasEnabled()) {
+            eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_INACTIVITY_ENABLE, standingReminder.getEnabled());
+        }
+
+        if (standingReminder.hasStart()) {
+            eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_INACTIVITY_START, XiaomiPreferences.prefFromHourMin(standingReminder.getStart()));
+        }
+
+        if (standingReminder.hasEnd()) {
+            eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_INACTIVITY_END, XiaomiPreferences.prefFromHourMin(standingReminder.getEnd()));
+        }
+
+        if (standingReminder.hasDnd()) {
+            eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_INACTIVITY_DND, standingReminder.getDnd());
+        }
+
+        if (standingReminder.hasDndStart()) {
+            eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_INACTIVITY_DND_START, XiaomiPreferences.prefFromHourMin(standingReminder.getDndStart()));
+        }
+
+        if (standingReminder.hasDndEnd()) {
+            eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_INACTIVITY_DND_END, XiaomiPreferences.prefFromHourMin(standingReminder.getDndEnd()));
+        }
 
         getSupport().evaluateGBDeviceEvent(eventUpdatePreferences);
     }
@@ -734,9 +764,15 @@ public class XiaomiHealthService extends AbstractXiaomiService {
         LOG.debug("Got stress config");
 
         final GBDeviceEventUpdatePreferences eventUpdatePreferences = new GBDeviceEventUpdatePreferences()
-                .withPreference(XiaomiPreferences.FEAT_STRESS, true)
-                .withPreference(DeviceSettingsPreferenceConst.PREF_HEARTRATE_STRESS_MONITORING, stress.getAllDayTracking())
-                .withPreference(DeviceSettingsPreferenceConst.PREF_HEARTRATE_STRESS_RELAXATION_REMINDER, stress.getRelaxReminder().getEnabled());
+                .withPreference(XiaomiPreferences.FEAT_STRESS, true);
+
+        if (stress.hasAllDayTracking()) {
+            eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_HEARTRATE_STRESS_MONITORING, stress.getAllDayTracking());
+        }
+
+        if (stress.hasRelaxReminder() && stress.getRelaxReminder().hasEnabled()) {
+            eventUpdatePreferences.withPreference(DeviceSettingsPreferenceConst.PREF_HEARTRATE_STRESS_RELAXATION_REMINDER, stress.getRelaxReminder().getEnabled());
+        }
 
         getSupport().evaluateGBDeviceEvent(eventUpdatePreferences);
     }
