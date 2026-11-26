@@ -57,6 +57,12 @@ public class XiaomiSppProtocolV2 extends AbstractXiaomiSppProtocol {
     static final long RESEND_TIMEOUT_MILLIS = 10_000L;
     /// Resend timeouts in a row without any ack before the link is considered dead.
     static final int MAX_TIMEOUTS_WITHOUT_ACK = 3;
+    /// Data frames allowed in flight before the next one waits for an ack. The Redmi Watch 5 Lite
+    /// acks each 4 KiB upload chunk only after ~1.25 s and drops the connection when a watchface
+    /// upload is written in one burst.
+    static final int MAX_DATA_PACKETS_IN_FLIGHT = 1;
+    /// Upper bound for that wait; after it the packet is sent anyway and the resend logic takes over.
+    static final long IN_FLIGHT_WAIT_MILLIS = 3_000L;
 
     private final XiaomiSppSupport support;
     private final XiaomiSppV2SendWindow sendWindow = new XiaomiSppV2SendWindow();
@@ -93,6 +99,11 @@ public class XiaomiSppProtocolV2 extends AbstractXiaomiSppProtocol {
                 0
         );
         return percentage > 0 && ThreadLocalRandom.current().nextInt(100) < percentage;
+    }
+
+    @VisibleForTesting
+    protected int maxDataPacketsInFlight() {
+        return MAX_DATA_PACKETS_IN_FLIGHT;
     }
 
     private void sendAck(final int sequenceNumber) {
@@ -314,6 +325,10 @@ public class XiaomiSppProtocolV2 extends AbstractXiaomiSppProtocol {
                 .getPacketPayloadBytes(support.getAuthService());
 
         return new FunctionAction(socket -> {
+            if (!sendWindow.awaitRoom(maxDataPacketsInFlight(), IN_FLIGHT_WAIT_MILLIS)) {
+                LOG.warn("no ack for packet {} within {} ms, sending next packet anyway",
+                        sendWindow.getOldestUnacked(), IN_FLIGHT_WAIT_MILLIS);
+            }
             final int sequenceNumber = sendWindow.nextSequenceNumber();
             final byte[] frame = XiaomiSppPacketV2.encodeFrame(PACKET_TYPE_DATA, sequenceNumber, packetPayload);
             sendWindow.onSent(sequenceNumber, frame);

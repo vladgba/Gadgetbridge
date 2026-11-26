@@ -80,7 +80,27 @@ final class XiaomiSppV2SendWindow {
             frame = unacked.removeFirst();
             released++;
         } while (frame.sequenceNumber != sequenceNumber);
+        notifyAll();
         return released;
+    }
+
+    /// Blocks until fewer than {@code maxInFlight} frames are unacked, or the timeout expires.
+    /// Returns false on timeout.
+    synchronized boolean awaitRoom(final int maxInFlight, final long timeoutMillis) {
+        final long deadline = System.currentTimeMillis() + timeoutMillis;
+        while (unacked.size() >= maxInFlight) {
+            final long remaining = deadline - System.currentTimeMillis();
+            if (remaining <= 0) {
+                return false;
+            }
+            try {
+                wait(remaining);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -108,6 +128,7 @@ final class XiaomiSppV2SendWindow {
 
     synchronized void clear() {
         unacked.clear();
+        notifyAll();
         nextSequenceNumber = 0;
     }
 }
