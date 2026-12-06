@@ -37,6 +37,10 @@ import java.util.Map;
 import java.util.zip.CRC32;
 
 import nodomain.freeyourgadget.gadgetbridge.database.DBHelper;
+import nodomain.freeyourgadget.gadgetbridge.entities.GenericRespiratoryRateSample;
+import nodomain.freeyourgadget.gadgetbridge.entities.GenericRespiratoryRateSampleDao;
+import nodomain.freeyourgadget.gadgetbridge.entities.HeartPulseSample;
+import nodomain.freeyourgadget.gadgetbridge.entities.HeartPulseSampleDao;
 import nodomain.freeyourgadget.gadgetbridge.entities.XiaomiSleepStageSample;
 import nodomain.freeyourgadget.gadgetbridge.entities.XiaomiSleepStageSampleDao;
 import nodomain.freeyourgadget.gadgetbridge.entities.XiaomiSleepTimeSample;
@@ -818,7 +822,7 @@ public class SleepDetailsParserTest extends TestBase {
     }
 
     @Test
-    public void v6EmptyStageUpdateDoesNotOverwriteFinalizedSession() {
+    public void v6SummaryWithoutStagesDoesNotOverwriteSessionWithStages() {
         final int bedTime = 1700000000;
         final int wakeupTime = bedTime + 60 * 60;
 
@@ -840,7 +844,10 @@ public class SleepDetailsParserTest extends TestBase {
         buf.putShort((short) 0);  // HR count = 0
         final byte[] emptyStagesBytes = withCrc(trim(buf));
 
-        // Expectation: Existing finalized summary + stages are untouched!
+        // Expectation: Existing finalized summary + stages are untouched: both files claim to be final and
+        // nothing tells which one is newer, so the summary backed by stages is kept. New sessions without
+        // stages are covered by v6NewSessionWithoutStagesPersistsSummary, checkpoints by
+        // v6MatrixCheckpointWithStagesThenFinalSummaryOnly.
         assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), emptyStagesBytes));
         assertEquals(Long.valueOf(wakeupTime * 1000L), singleSummary().getWakeupTime());
         assertEquals(2, orderedStages().size());
@@ -945,6 +952,295 @@ public class SleepDetailsParserTest extends TestBase {
         assertEquals(Long.valueOf(wakeupTime * 1000L), singleSummary().getWakeupTime());
     }
 
+    @Test
+    public void v6NewSessionWithoutStagesPersistsSummary() {
+        final int bedTime = 1700000000;
+        final int wakeupTime = bedTime + 50 * 60;
+        final byte[] bytes = v6SummaryOnlyFile(bedTime, wakeupTime, 1, 48);
+
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
+        assertEquals(0, orderedStages().size());
+        final XiaomiSleepTimeSample summary = singleSummary();
+        assertEquals(bedTime * 1000L, summary.getTimestamp());
+        assertEquals(Long.valueOf(wakeupTime * 1000L), summary.getWakeupTime());
+        assertEquals(Integer.valueOf(48), summary.getTotalDuration());
+        assertTrue(summary.getIsAwake());
+
+        // A repeated sync of the same file changes nothing
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
+        assertEquals(0, orderedStages().size());
+        assertSummaryEqual(summary, singleSummary());
+    }
+
+    @Test
+    public void v5NewSessionWithoutStagesPersistsSummary() {
+        final int bedTime = 1700000000;
+        final int wakeupTime = bedTime + 40 * 60;
+
+        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        writeFileId(out, 5, bedTime);
+        out.write(0); // padding
+        out.write(0x00); // 2-byte header bitmask: no optional sections
+        out.write(0x00);
+        out.write(1); // isAwake
+        writeIntLE(out, bedTime);
+        writeIntLE(out, wakeupTime);
+        out.write(95); // sleep efficiency
+        writeIntLE(out, 120); // sleep latency
+        writeIntLE(out, wakeupTime - (bedTime - 120)); // in-bed duration
+        writeIntLE(out, bedTime - 120); // goBedTime
+        writeIntLE(out, wakeupTime); // leaveBedTime
+        final ByteBuffer packet = framedPacketBuffer();
+        appendSummaryPacket(packet, bedTime, 38, 0, 0, 0, 0, 0x01);
+        final byte[] packetBytes = trim(packet);
+        out.write(packetBytes, 0, packetBytes.length);
+        appendCrc(out);
+
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(5, bedTime), out.toByteArray()));
+        assertEquals(0, orderedStages().size());
+        final XiaomiSleepTimeSample summary = singleSummary();
+        assertEquals(bedTime * 1000L, summary.getTimestamp());
+        assertEquals(Long.valueOf(wakeupTime * 1000L), summary.getWakeupTime());
+        assertEquals(Long.valueOf((bedTime - 120) * 1000L), summary.getIntoBedTime());
+        assertEquals(Integer.valueOf(38), summary.getTotalDuration());
+    }
+
+    @Test
+    public void v4NewSessionWithoutStagesPersistsSummary() {
+        final int bedTime = 1700000000;
+        final int wakeupTime = bedTime + 40 * 60;
+
+        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        writeFileId(out, 4, bedTime);
+        out.write(0); // padding
+        out.write(0x00); // header bitmask: no optional sections
+        out.write(1); // isAwake
+        writeIntLE(out, bedTime);
+        writeIntLE(out, wakeupTime);
+        appendCrc(out);
+
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(4, bedTime), out.toByteArray()));
+        assertEquals(0, orderedStages().size());
+        final XiaomiSleepTimeSample summary = singleSummary();
+        assertEquals(bedTime * 1000L, summary.getTimestamp());
+        assertEquals(Long.valueOf(wakeupTime * 1000L), summary.getWakeupTime());
+    }
+
+    @Test
+    public void v6SummaryOnlySessionIsCompletedByLaterFileWithStages() {
+        final int bedTime = 1700000000;
+        final int wakeupTime = bedTime + 60 * 60;
+
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime),
+                v6SummaryOnlyFile(bedTime, wakeupTime, 1, 60)));
+        assertEquals(0, orderedStages().size());
+        assertEquals(Integer.valueOf(60), singleSummary().getTotalDuration());
+
+        // A later file for the same session now carries stages
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime),
+                v6File(bedTime, wakeupTime, 1, new int[][]{{1, 20}, {2, 25}, {3, 15}})));
+        final List<XiaomiSleepStageSample> stages = orderedStages();
+        assertEquals(3, stages.size());
+        assertEquals(bedTime * 1000L, stages.get(0).getTimestamp());
+        assertEquals(Long.valueOf(wakeupTime * 1000L), singleSummary().getWakeupTime());
+
+        // Replaying the summary-only file afterwards must not touch the completed session
+        final XiaomiSleepTimeSample completed = singleSummary();
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime),
+                v6SummaryOnlyFile(bedTime, wakeupTime, 1, 60)));
+        assertStagesEqual(stages, orderedStages());
+        assertSummaryEqual(completed, singleSummary());
+    }
+
+    @Test
+    public void v6SummaryOnlyCheckpointIsReplacedByFinalSummaryOnly() {
+        final int bedTime = 1700000000;
+
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime),
+                v6SummaryOnlyFile(bedTime, bedTime + 30 * 60, 0, 30)));
+        assertFalse(singleSummary().getIsAwake());
+
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime),
+                v6SummaryOnlyFile(bedTime, bedTime + 45 * 60, 1, 45)));
+        final XiaomiSleepTimeSample summary = singleSummary();
+        assertTrue(summary.getIsAwake());
+        assertEquals(Long.valueOf((bedTime + 45 * 60) * 1000L), summary.getWakeupTime());
+        assertEquals(Integer.valueOf(45), summary.getTotalDuration());
+
+        // An older checkpoint replayed afterwards is ignored
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime),
+                v6SummaryOnlyFile(bedTime, bedTime + 30 * 60, 0, 30)));
+        assertSummaryEqual(summary, singleSummary());
+    }
+
+    @Test
+    public void v6StagesParseFailureOnNewSessionStillPersistsSummary() {
+        final int bedTime = 1700000000;
+        final int wakeupTime = bedTime + 60 * 60;
+        final ByteBuffer buf = v6Header(bedTime, wakeupTime, 1);
+        buf.order(ByteOrder.LITTLE_ENDIAN);
+        buf.putShort((short) 60); // HR unit
+        buf.putShort((short) 0);  // HR count = 0
+        appendStagePacket(buf, bedTime, new int[][]{{1, 30}, {2, 30}});
+        final byte[] full = trim(buf);
+        final byte[] truncated = new byte[full.length - 2]; // cut the stage packet payload
+        System.arraycopy(full, 0, truncated, 0, truncated.length);
+
+        // As before version 6 support: failure is reported, the header summary is kept, no stage is stored
+        assertFalse(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), truncated));
+        assertEquals(0, orderedStages().size());
+        final XiaomiSleepTimeSample summary = singleSummary();
+        assertEquals(bedTime * 1000L, summary.getTimestamp());
+        assertEquals(Long.valueOf(wakeupTime * 1000L), summary.getWakeupTime());
+    }
+
+    // Arrival order matrix for files describing the same session (same bedTime). Each scenario is run in
+    // both orders on an empty database, then every file is imported again in the same order: the
+    // reimport must not change anything.
+
+    @Test
+    public void v6MatrixSummaryOnlyThenSummaryWithStages() {
+        final int bedTime = 1700000000;
+        final byte[] summaryOnly = v6SummaryOnlyFile(bedTime, bedTime + 60 * 60, 1, 55);
+        final byte[] withStages = v6File(bedTime, bedTime + 60 * 60, 1, new int[][]{{1, 20}, {2, 25}, {3, 15}});
+
+        final String forward = importTwice(summaryOnly, withStages);
+        assertEquals(3, orderedStages().size());
+        assertEquals(Long.valueOf((bedTime + 60 * 60) * 1000L), singleSummary().getWakeupTime());
+
+        final String reverse = importTwice(withStages, summaryOnly);
+        assertEquals(forward, reverse);
+    }
+
+    @Test
+    public void v6MatrixCheckpointWithStagesThenFinalSummaryOnly() {
+        final int bedTime = 1700000000;
+        final int checkpointWakeup = bedTime + 60 * 60;
+        final int finalWakeup = bedTime + 90 * 60;
+        final byte[] checkpoint = v6File(bedTime, checkpointWakeup, 0, new int[][]{{1, 30}, {2, 30}});
+        final byte[] finalSummaryOnly = v6SummaryOnlyFile(bedTime, finalWakeup, 1, 85);
+
+        // The final summary replaces the checkpoint summary. The checkpoint stages are kept as they are:
+        // nothing is generated for the last 30 minutes, which the stages do not cover.
+        importTwice(checkpoint, finalSummaryOnly);
+        final XiaomiSleepTimeSample summary = singleSummary();
+        assertTrue(summary.getIsAwake());
+        assertEquals(Long.valueOf(finalWakeup * 1000L), summary.getWakeupTime());
+        assertEquals(Integer.valueOf(85), summary.getTotalDuration());
+        final List<XiaomiSleepStageSample> stages = orderedStages();
+        assertEquals(2, stages.size());
+        assertEquals(bedTime * 1000L, stages.get(0).getTimestamp());
+        assertEquals((bedTime + 30 * 60) * 1000L, stages.get(1).getTimestamp());
+
+        // Reverse order: the checkpoint is older than the stored final summary and is rejected, stages
+        // included, so the session keeps no stages. Stages are only stored with the summary of their file.
+        importTwice(finalSummaryOnly, checkpoint);
+        final XiaomiSleepTimeSample reverseSummary = singleSummary();
+        assertTrue(reverseSummary.getIsAwake());
+        assertEquals(Long.valueOf(finalWakeup * 1000L), reverseSummary.getWakeupTime());
+        assertEquals(Integer.valueOf(85), reverseSummary.getTotalDuration());
+        assertEquals(0, orderedStages().size());
+    }
+
+    @Test
+    public void v6MatrixCheckpointWithStagesThenShorterFinalSummaryOnly() {
+        final int bedTime = 1700000000;
+        final byte[] checkpoint = v6File(bedTime, bedTime + 60 * 60, 0, new int[][]{{1, 30}, {2, 30}});
+        final byte[] shorterFinalSummaryOnly = v6SummaryOnlyFile(bedTime, bedTime + 45 * 60, 1, 40);
+
+        // A summary without stages that would end before the stored stages is not applied, in either
+        // order the stages stay inside the session window
+        importTwice(checkpoint, shorterFinalSummaryOnly);
+        assertFalse(singleSummary().getIsAwake());
+        assertEquals(Long.valueOf((bedTime + 60 * 60) * 1000L), singleSummary().getWakeupTime());
+        assertEquals(2, orderedStages().size());
+
+        importTwice(shorterFinalSummaryOnly, checkpoint);
+        assertTrue(singleSummary().getIsAwake());
+        assertEquals(Long.valueOf((bedTime + 45 * 60) * 1000L), singleSummary().getWakeupTime());
+        assertEquals(0, orderedStages().size());
+    }
+
+    @Test
+    public void v6MatrixFinalAndOlderCheckpointBothWithStages() {
+        final int bedTime = 1700000000;
+        final byte[] finalFile = v6File(bedTime, bedTime + 90 * 60, 1, new int[][]{{1, 30}, {2, 30}, {3, 30}});
+        final byte[] checkpoint = v6File(bedTime, bedTime + 60 * 60, 0, new int[][]{{1, 40}, {2, 20}});
+
+        final String forward = importTwice(finalFile, checkpoint);
+        final List<XiaomiSleepStageSample> stages = orderedStages();
+        assertEquals(3, stages.size());
+        assertEquals((bedTime + 30 * 60) * 1000L, stages.get(1).getTimestamp());
+        assertTrue(singleSummary().getIsAwake());
+
+        final String reverse = importTwice(checkpoint, finalFile);
+        assertEquals(forward, reverse);
+    }
+
+    @Test
+    public void v6MatrixContradictoryFinalizedSummaries() {
+        final int bedTime = 1700000000;
+
+        // Finalized summary backed by stages against a finalized summary without stages: the summary
+        // backed by stages is kept in both orders
+        final byte[] withStages = v6File(bedTime, bedTime + 90 * 60, 1, new int[][]{{1, 30}, {2, 30}, {3, 30}});
+        final byte[] summaryOnly = v6SummaryOnlyFile(bedTime, bedTime + 120 * 60, 1, 110);
+        final String forward = importTwice(withStages, summaryOnly);
+        assertEquals(Long.valueOf((bedTime + 90 * 60) * 1000L), singleSummary().getWakeupTime());
+        assertEquals(3, orderedStages().size());
+        assertEquals(forward, importTwice(summaryOnly, withStages));
+
+        // Two finalized files with stages: nothing in the files orders them, so the last one imported
+        // wins, with its own stages only (see v6FinalizedSessionReimportBehaviorAndOrderDependencyDocumentation)
+        final byte[] longer = v6File(bedTime, bedTime + 90 * 60, 1, new int[][]{{1, 30}, {2, 30}, {3, 30}});
+        final byte[] shorter = v6File(bedTime, bedTime + 80 * 60, 1, new int[][]{{2, 50}, {1, 30}});
+        importTwice(longer, shorter);
+        assertEquals(Long.valueOf((bedTime + 80 * 60) * 1000L), singleSummary().getWakeupTime());
+        assertStageTimestamps(bedTime, 0, 50);
+        importTwice(shorter, longer);
+        assertEquals(Long.valueOf((bedTime + 90 * 60) * 1000L), singleSummary().getWakeupTime());
+        assertStageTimestamps(bedTime, 0, 30, 60);
+
+        // Two finalized files without stages: the last one imported wins as well
+        final byte[] summaryOnly60 = v6SummaryOnlyFile(bedTime, bedTime + 60 * 60, 1, 55);
+        final byte[] summaryOnly70 = v6SummaryOnlyFile(bedTime, bedTime + 70 * 60, 1, 66);
+        importTwice(summaryOnly60, summaryOnly70);
+        assertEquals(Integer.valueOf(66), singleSummary().getTotalDuration());
+        importTwice(summaryOnly70, summaryOnly60);
+        assertEquals(Integer.valueOf(55), singleSummary().getTotalDuration());
+        assertEquals(0, orderedStages().size());
+    }
+
+    @Test
+    public void v6MatrixStagesCoveringPartOfTheSummary() {
+        final int bedTime = 1700000000;
+        // Stages cover 60 of the 90 minutes of the summary
+        final byte[] partial = v6File(bedTime, bedTime + 90 * 60, 1, new int[][]{{1, 30}, {2, 30}});
+
+        importTwice(partial);
+        assertEquals(Long.valueOf((bedTime + 90 * 60) * 1000L), singleSummary().getWakeupTime());
+        // Exactly the stages of the file: no stage is added for the uncovered end of the session
+        assertStageTimestamps(bedTime, 0, 30);
+    }
+
+    @Test
+    public void v6SummaryOnlyFileUpdatesSessionStoredBySleepStagesParser() {
+        final int bedTime = 1700000000;
+        // Sleep stages files store their summary with isAwake = false, as SleepStagesParser always does
+        assertTrue(new SleepStagesParser().parse(getContext(), gbDevice, sleepFileId(2, bedTime),
+                sleepStagesV2File(bedTime, bedTime + 60 * 60, new int[][]{{0, 3}, {30 * 60, 2}})));
+        assertFalse(singleSummary().getIsAwake());
+        assertEquals(2, orderedStages().size());
+
+        // A finalized details file without stages updates the summary, as before version 6 support,
+        // and leaves the stored stages alone
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime),
+                v6SummaryOnlyFile(bedTime, bedTime + 70 * 60, 1, 65)));
+        assertTrue(singleSummary().getIsAwake());
+        assertEquals(Long.valueOf((bedTime + 70 * 60) * 1000L), singleSummary().getWakeupTime());
+        assertStageTimestamps(bedTime, 0, 30);
+    }
+
     private XiaomiActivityFileId sleepFileId(final int version, final int timestampSeconds) {
         return new XiaomiActivityFileId(
                 new Date(timestampSeconds * 1000L),
@@ -968,6 +1264,112 @@ public class SleepDetailsParserTest extends TestBase {
                 .list();
         assertEquals(1, summaries.size());
         return summaries.get(0);
+    }
+
+    /**
+     * Imports the files in order into an empty database, then imports them again in the same order and
+     * checks that nothing changed. Returns the persisted state.
+     */
+    private String importTwice(final byte[]... files) {
+        daoSession.getXiaomiSleepTimeSampleDao().deleteAll();
+        daoSession.getXiaomiSleepStageSampleDao().deleteAll();
+        daoSession.getHeartPulseSampleDao().deleteAll();
+        daoSession.getGenericRespiratoryRateSampleDao().deleteAll();
+        daoSession.clear();
+
+        for (final byte[] file : files) {
+            assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, 1700000000), file));
+        }
+        final String state = persistedState();
+        for (final byte[] file : files) {
+            assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, 1700000000), file));
+        }
+        assertEquals("reimport changed the persisted state", state, persistedState());
+        return state;
+    }
+
+    /**
+     * Every persisted summary, stage, heart pulse and respiratory rate row, in a deterministic order.
+     */
+    private String persistedState() {
+        daoSession.clear();
+        final StringBuilder sb = new StringBuilder();
+        for (final XiaomiSleepTimeSample s : daoSession.getXiaomiSleepTimeSampleDao().queryBuilder()
+                .orderAsc(XiaomiSleepTimeSampleDao.Properties.DeviceId, XiaomiSleepTimeSampleDao.Properties.Timestamp).list()) {
+            sb.append("summary ").append(s.getDeviceId()).append(' ').append(s.getTimestamp())
+                    .append(' ').append(s.getWakeupTime()).append(' ').append(s.getIntoBedTime())
+                    .append(' ').append(s.getIsAwake()).append(' ').append(s.getTotalDuration())
+                    .append(' ').append(s.getDeepSleepDuration()).append(' ').append(s.getLightSleepDuration())
+                    .append(' ').append(s.getRemSleepDuration()).append(' ').append(s.getAwakeDuration()).append('\n');
+        }
+        for (final XiaomiSleepStageSample s : daoSession.getXiaomiSleepStageSampleDao().queryBuilder()
+                .orderAsc(XiaomiSleepStageSampleDao.Properties.DeviceId, XiaomiSleepStageSampleDao.Properties.Timestamp).list()) {
+            sb.append("stage ").append(s.getDeviceId()).append(' ').append(s.getTimestamp())
+                    .append(' ').append(s.getStage()).append('\n');
+        }
+        for (final HeartPulseSample s : daoSession.getHeartPulseSampleDao().queryBuilder()
+                .orderAsc(HeartPulseSampleDao.Properties.DeviceId, HeartPulseSampleDao.Properties.Timestamp).list()) {
+            sb.append("pulse ").append(s.getDeviceId()).append(' ').append(s.getTimestamp()).append('\n');
+        }
+        for (final GenericRespiratoryRateSample s : daoSession.getGenericRespiratoryRateSampleDao().queryBuilder()
+                .orderAsc(GenericRespiratoryRateSampleDao.Properties.DeviceId, GenericRespiratoryRateSampleDao.Properties.Timestamp).list()) {
+            sb.append("respiratoryRate ").append(s.getDeviceId()).append(' ').append(s.getTimestamp())
+                    .append(' ').append(s.getRespiratoryRate()).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private void assertStageTimestamps(final int bedTime, final int... offsetsMinutes) {
+        final List<XiaomiSleepStageSample> stages = orderedStages();
+        assertEquals(offsetsMinutes.length, stages.size());
+        for (int i = 0; i < offsetsMinutes.length; i++) {
+            assertEquals("stage " + i, (bedTime + offsetsMinutes[i] * 60L) * 1000L, stages.get(i).getTimestamp());
+        }
+    }
+
+    /**
+     * Version 2 sleep stages file, as read by {@link SleepStagesParser}: phases are {offset from bedTime
+     * in seconds, stored stage value}.
+     */
+    private static byte[] sleepStagesV2File(final int bedTime, final int wakeupTime, final int[][] phases) {
+        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        writeFileId(out, 2, bedTime);
+        out.write(0); // padding
+        out.write(new byte[]{(byte) 0xff, (byte) 0xff, 0, 0, 0, 0, 0}, 0, 7); // unknown
+        final int minutes = (wakeupTime - bedTime) / 60;
+        out.write(minutes & 0xff); // sleep duration, u16
+        out.write((minutes >> 8) & 0xff);
+        writeIntLE(out, bedTime);
+        writeIntLE(out, wakeupTime);
+        out.write(new byte[3], 0, 3); // unknown
+        out.write(new byte[8], 0, 8); // deep, light, REM and awake durations
+        out.write(0); // unknown
+        for (final int[] phase : phases) {
+            writeIntLE(out, bedTime + phase[0]);
+            out.write(phase[1]);
+        }
+        appendCrc(out);
+        return out.toByteArray();
+    }
+
+    private static void assertStagesEqual(final List<XiaomiSleepStageSample> expected, final List<XiaomiSleepStageSample> actual) {
+        assertEquals(expected.size(), actual.size());
+        for (int i = 0; i < expected.size(); i++) {
+            assertEquals("timestamp " + i, expected.get(i).getTimestamp(), actual.get(i).getTimestamp());
+            assertEquals("stage " + i, expected.get(i).getStage(), actual.get(i).getStage());
+        }
+    }
+
+    private static void assertSummaryEqual(final XiaomiSleepTimeSample expected, final XiaomiSleepTimeSample actual) {
+        assertEquals(expected.getTimestamp(), actual.getTimestamp());
+        assertEquals(expected.getWakeupTime(), actual.getWakeupTime());
+        assertEquals(expected.getIntoBedTime(), actual.getIntoBedTime());
+        assertEquals(expected.getIsAwake(), actual.getIsAwake());
+        assertEquals(expected.getTotalDuration(), actual.getTotalDuration());
+        assertEquals(expected.getDeepSleepDuration(), actual.getDeepSleepDuration());
+        assertEquals(expected.getLightSleepDuration(), actual.getLightSleepDuration());
+        assertEquals(expected.getRemSleepDuration(), actual.getRemSleepDuration());
+        assertEquals(expected.getAwakeDuration(), actual.getAwakeDuration());
     }
 
     private static Map<Integer, Long> minutesByStage(final List<XiaomiSleepStageSample> stages, final long wakeupTimeMs) {
@@ -1004,6 +1406,19 @@ public class SleepDetailsParserTest extends TestBase {
         appendStagePacket(buf, bedTime, words);
         final byte[] bytes = trim(buf);
         return withCrc(bytes);
+    }
+
+    /**
+     * Summary-only file, as sent for naps and short sleeps: a type 16 summary and an empty type 17 packet.
+     */
+    private static byte[] v6SummaryOnlyFile(final int bedTime, final int wakeupTime, final int isAwake, final int sleepMinutes) {
+        final ByteBuffer buf = v6Header(bedTime, wakeupTime, isAwake);
+        buf.order(ByteOrder.LITTLE_ENDIAN);
+        buf.putShort((short) 60); // heart-rate unit
+        buf.putShort((short) 0); // heart-rate count
+        appendSummaryPacket(buf, bedTime - 40000, sleepMinutes, 0, 0, 0, 0, 0x01);
+        appendStagePacket(buf, bedTime - 40000, new int[0][]);
+        return withCrc(trim(buf));
     }
 
     private static ByteBuffer v6Header(final int bedTime, final int wakeupTime, final int isAwake) {
@@ -1051,6 +1466,36 @@ public class SleepDetailsParserTest extends TestBase {
             buf.putShort((short) ((word[0] << 12) | word[1]));
         }
         buf.order(ByteOrder.LITTLE_ENDIAN);
+    }
+
+    private static void appendPacket(final ByteBuffer buf, final long timestamp, final int type, final int dataLength, final byte[] data) {
+        buf.put((byte) 0xfb);
+        buf.put((byte) 0xfa);
+        buf.put((byte) 0xfc);
+        buf.put((byte) 0xff); // magic
+        buf.put((byte) 0x11); // header length
+        buf.order(ByteOrder.LITTLE_ENDIAN);
+        buf.putLong(timestamp);
+        buf.put((byte) 1); // parity
+        buf.put((byte) type);
+        buf.order(ByteOrder.BIG_ENDIAN);
+        buf.putShort((short) dataLength);
+        buf.put(data);
+        buf.order(ByteOrder.LITTLE_ENDIAN);
+    }
+
+    private static void appendSummaryPacket(final ByteBuffer buf, final long packetTimestampSeconds, final int sleep,
+                                            final int awake, final int light, final int rem, final int deep, final int flags) {
+        final ByteBuffer data = ByteBuffer.allocate(13).order(ByteOrder.BIG_ENDIAN);
+        data.put((byte) 0x10); // sleep index 1, no wake
+        data.putShort((short) sleep);
+        data.putShort((short) awake);
+        data.putShort((short) light);
+        data.putShort((short) rem);
+        data.putShort((short) deep);
+        data.put((byte) flags);
+        data.put((byte) 0);
+        appendPacket(buf, packetTimestampSeconds, 16, 13, data.array());
     }
 
     private static ByteBuffer framedPacketBuffer() {

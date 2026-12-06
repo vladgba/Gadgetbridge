@@ -421,106 +421,122 @@ public class SleepDetailsParser extends XiaomiActivityParser {
             summaries.add(sample);
         }
 
-        final List<XiaomiSleepStageSample> stages = new ArrayList<>();
-        for (final List<XiaomiSleepStageSample> sList : sessionStages.values()) {
-            stages.addAll(sList);
-        }
+        // Stages are only applied from fully parsed files. Summaries are persisted even when the file has
+        // no stages: short sleeps and naps only carry a type 16 summary (12 of 50 Watch S5 files), and
+        // earlier versions always persisted the summary. The file was already acknowledged on the device
+        // before parsing (XiaomiActivityFileFetcher), so data not persisted here is not sent again.
+        final Map<Long, List<XiaomiSleepStageSample>> stagesBySession = stagesParseFailed
+                ? new LinkedHashMap<>()
+                : sessionStages;
 
         boolean persistSuccess = !stagesParseFailed;
 
-        if (!stagesParseFailed && !stages.isEmpty()) {
-            // Save summary and stage samples atomically
-            try (DBHandler handler = GBApplication.acquireDB()) {
-                final DaoSession session = handler.getDaoSession();
+        // Save summary and stage samples atomically
+        try (DBHandler handler = GBApplication.acquireDB()) {
+            final DaoSession session = handler.getDaoSession();
 
-                session.runInTx(() -> {
-                    final Device device = DBHelper.getDevice(gbDevice, session);
-                    final XiaomiSleepTimeSampleProvider summaryProvider = new XiaomiSleepTimeSampleProvider(gbDevice, session);
-                    final Set<Long> acceptedSessions = new HashSet<>();
-                    final Map<Long, Long> previousWakeupTimes = new LinkedHashMap<>();
+            session.runInTx(() -> {
+                final Device device = DBHelper.getDevice(gbDevice, session);
+                final XiaomiSleepTimeSampleProvider summaryProvider = new XiaomiSleepTimeSampleProvider(gbDevice, session);
+                final Set<Long> acceptedSessions = new HashSet<>();
+                final Map<Long, Long> previousWakeupTimes = new LinkedHashMap<>();
 
-                    for (final XiaomiSleepTimeSample summary : summaries) {
-                        summary.setDevice(device);
-                        summary.setUser(DBHelper.getUser(session));
+                for (final XiaomiSleepTimeSample summary : summaries) {
+                    summary.setDevice(device);
+                    summary.setUser(DBHelper.getUser(session));
 
-                        final long sessionBedTime = summary.getTimestamp();
+                    final long sessionBedTime = summary.getTimestamp();
+                    final boolean hasStages = stagesBySession.containsKey(sessionBedTime / 1000L);
 
-                        // Check for existing session with same bedtime
-                        final List<XiaomiSleepTimeSample> existingSamples = summaryProvider.getAllSamples(sessionBedTime, sessionBedTime);
-                        if (!existingSamples.isEmpty()) {
-                            final XiaomiSleepTimeSample existingSample = existingSamples.get(0);
-                            final boolean existingIsFinished = Boolean.TRUE.equals(existingSample.getIsAwake());
-                            final boolean newIsFinished = Boolean.TRUE.equals(summary.getIsAwake());
+                    // Check for existing session with same bedtime
+                    final List<XiaomiSleepTimeSample> existingSamples = summaryProvider.getAllSamples(sessionBedTime, sessionBedTime);
+                    if (!existingSamples.isEmpty()) {
+                        final XiaomiSleepTimeSample existingSample = existingSamples.get(0);
+                        final boolean existingIsFinished = Boolean.TRUE.equals(existingSample.getIsAwake());
+                        final boolean newIsFinished = Boolean.TRUE.equals(summary.getIsAwake());
 
-                            // If existing session is already finalized and the incoming update is an unfinalized checkpoint, reject
-                            if (existingIsFinished && !newIsFinished) {
-                                LOG.warn("Ignoring sleep update - existing session is already finalized ({})", existingSample.getWakeupTime());
+                        // A summary without stages leaves the stored stages untouched: they are neither
+                        // deleted nor extended. It may only replace a checkpoint (isAwake = 0) whose
+                        // window it contains, so that the stored stages stay inside the session window.
+                        // A finalized session with stages is kept: nothing in the files tells whether
+                        // a finalized summary without stages is newer than the one backed by stages.
+                        if (!hasStages && hasStoredStages(session, device, existingSample)) {
+                            final boolean containsExistingWindow = existingSample.getWakeupTime() != null
+                                    && summary.getWakeupTime() != null
+                                    && summary.getWakeupTime() >= existingSample.getWakeupTime();
+                            if (existingIsFinished || !containsExistingWindow) {
+                                LOG.warn("Ignoring sleep summary without stages - existing session at {} has stages", sessionBedTime);
                                 continue;
-                            }
-                            // If both are unfinalized checkpoints and existing covers a later wakeup time, reject older incoming file
-                            if (!existingIsFinished && !newIsFinished && existingSample.getWakeupTime() != null
-                                    && summary.getWakeupTime() != null && existingSample.getWakeupTime() > summary.getWakeupTime()) {
-                                LOG.warn("Ignoring sleep checkpoint - existing checkpoint covers later wakeup ({})", existingSample.getWakeupTime());
-                                continue;
-                            }
-
-                            if (existingSample.getWakeupTime() != null) {
-                                previousWakeupTimes.put(sessionBedTime, existingSample.getWakeupTime());
                             }
                         }
-
-                        // In the Xiaomi protocol, each sleep session is permanently identified by its fileId
-                        // timestamp (bedTime). Cross-file bedtime revisions are not observed in real captures;
-                        // session matching and cleanup are strictly scoped to sessionBedTime.
-                        summaryProvider.addSample(summary);
-                        acceptedSessions.add(sessionBedTime);
-                    }
-
-                    final List<XiaomiSleepStageSample> stagesToPersist = new ArrayList<>();
-
-                    for (final Map.Entry<Long, List<XiaomiSleepStageSample>> entry : sessionStages.entrySet()) {
-                        final List<XiaomiSleepStageSample> sList = entry.getValue();
-                        final long start = sList.get(0).getTimestamp();
-                        // Only update stages for sessions that were accepted (not older/rejected intermediate files)
-                        if (!summaries.isEmpty() && !acceptedSessions.contains(start)) {
-                            LOG.warn("Skipping sleep stages for rejected/older session at {}", start);
+                        // If existing session is already finalized and the incoming update is an unfinalized checkpoint, reject
+                        if (existingIsFinished && !newIsFinished) {
+                            LOG.warn("Ignoring sleep update - existing session is already finalized ({})", existingSample.getWakeupTime());
+                            continue;
+                        }
+                        // If both are unfinalized checkpoints and existing covers a later wakeup time, reject older incoming file
+                        if (!existingIsFinished && !newIsFinished && existingSample.getWakeupTime() != null
+                                && summary.getWakeupTime() != null && existingSample.getWakeupTime() > summary.getWakeupTime()) {
+                            LOG.warn("Ignoring sleep checkpoint - existing checkpoint covers later wakeup ({})", existingSample.getWakeupTime());
                             continue;
                         }
 
-                        final Long durationMs = sessionDurations.get(entry.getKey());
-                        long end = (durationMs != null && durationMs > 0) ? (start + durationMs) : (sList.get(sList.size() - 1).getTimestamp() + 1);
-                        if (wakeupTime > 0 && wakeupTime * 1000L > start) {
-                            end = Math.max(end, wakeupTime * 1000L);
-                        }
-                        final Long prevWakeup = previousWakeupTimes.get(start);
-                        if (prevWakeup != null && prevWakeup > start) {
-                            end = Math.max(end, prevWakeup);
-                        }
-
-                        session.getXiaomiSleepStageSampleDao().queryBuilder()
-                                .where(
-                                        XiaomiSleepStageSampleDao.Properties.DeviceId.eq(device.getId()),
-                                        XiaomiSleepStageSampleDao.Properties.Timestamp.ge(start),
-                                        XiaomiSleepStageSampleDao.Properties.Timestamp.lt(end)
-                                )
-                                .buildDelete()
-                                .executeDeleteWithoutDetachingEntities();
-
-                        stagesToPersist.addAll(sList);
-                    }
-
-                    if (!stagesToPersist.isEmpty()) {
-                        final XiaomiSleepStageSampleProvider stageSampleProvider = new XiaomiSleepStageSampleProvider(gbDevice, session);
-                        if (!stageSampleProvider.persistSamples(stagesToPersist, context)) {
-                            throw new IllegalStateException("Failed to persist sleep stage samples");
+                        if (existingSample.getWakeupTime() != null) {
+                            previousWakeupTimes.put(sessionBedTime, existingSample.getWakeupTime());
                         }
                     }
-                });
-            } catch (final Exception e) {
-                GB.toast(context, "Error saving sleep data", Toast.LENGTH_LONG, GB.ERROR);
-                LOG.error("Error saving sleep data", e);
-                persistSuccess = false;
-            }
+
+                    // In the Xiaomi protocol, each sleep session is permanently identified by its fileId
+                    // timestamp (bedTime). Cross-file bedtime revisions are not observed in real captures;
+                    // session matching and cleanup are strictly scoped to sessionBedTime.
+                    summaryProvider.addSample(summary);
+                    acceptedSessions.add(sessionBedTime);
+                }
+
+                final List<XiaomiSleepStageSample> stagesToPersist = new ArrayList<>();
+
+                for (final Map.Entry<Long, List<XiaomiSleepStageSample>> entry : stagesBySession.entrySet()) {
+                    final List<XiaomiSleepStageSample> sList = entry.getValue();
+                    final long start = sList.get(0).getTimestamp();
+                    // Only update stages for sessions that were accepted (not older/rejected intermediate files)
+                    if (!acceptedSessions.contains(start)) {
+                        LOG.warn("Skipping sleep stages for rejected/older session at {}", start);
+                        continue;
+                    }
+
+                    final Long durationMs = sessionDurations.get(entry.getKey());
+                    long end = (durationMs != null && durationMs > 0) ? (start + durationMs) : (sList.get(sList.size() - 1).getTimestamp() + 1);
+                    if (wakeupTime > 0 && wakeupTime * 1000L > start) {
+                        end = Math.max(end, wakeupTime * 1000L);
+                    }
+                    final Long prevWakeup = previousWakeupTimes.get(start);
+                    if (prevWakeup != null && prevWakeup > start) {
+                        end = Math.max(end, prevWakeup);
+                    }
+
+                    session.getXiaomiSleepStageSampleDao().queryBuilder()
+                            .where(
+                                    XiaomiSleepStageSampleDao.Properties.DeviceId.eq(device.getId()),
+                                    XiaomiSleepStageSampleDao.Properties.Timestamp.ge(start),
+                                    XiaomiSleepStageSampleDao.Properties.Timestamp.lt(end)
+                            )
+                            .buildDelete()
+                            .executeDeleteWithoutDetachingEntities();
+
+                    stagesToPersist.addAll(sList);
+                }
+
+                if (!stagesToPersist.isEmpty()) {
+                    final XiaomiSleepStageSampleProvider stageSampleProvider = new XiaomiSleepStageSampleProvider(gbDevice, session);
+                    if (!stageSampleProvider.persistSamples(stagesToPersist, context)) {
+                        throw new IllegalStateException("Failed to persist sleep stage samples");
+                    }
+                }
+            });
+        } catch (final Exception e) {
+            GB.toast(context, "Error saving sleep data", Toast.LENGTH_LONG, GB.ERROR);
+            LOG.error("Error saving sleep data", e);
+            persistSuccess = false;
         }
 
         // Save the heart pulse samples
@@ -548,6 +564,21 @@ public class SleepDetailsParser extends XiaomiActivityParser {
         }
 
         return persistSuccess;
+    }
+
+    /**
+     * Whether stage samples are already stored for the given existing sleep session.
+     */
+    private static boolean hasStoredStages(final DaoSession session, final Device device, final XiaomiSleepTimeSample existing) {
+        final long start = existing.getTimestamp();
+        final long end = existing.getWakeupTime() != null ? Math.max(existing.getWakeupTime(), start + 1) : start + 1;
+        return session.getXiaomiSleepStageSampleDao().queryBuilder()
+                .where(
+                        XiaomiSleepStageSampleDao.Properties.DeviceId.eq(device.getId()),
+                        XiaomiSleepStageSampleDao.Properties.Timestamp.ge(start),
+                        XiaomiSleepStageSampleDao.Properties.Timestamp.lt(end)
+                )
+                .count() > 0;
     }
 
     private static boolean readStagePacketHeader(final ByteBuffer buffer) {
