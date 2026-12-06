@@ -53,14 +53,30 @@ import nodomain.freeyourgadget.gadgetbridge.test.TestBase;
  * Tests for {@link SleepDetailsParser}, covering sleep details version 6
  * (observed on Xiaomi Watch S5) and the unchanged behavior of earlier versions.
  *
- * <p>Real version 6 captures are stored under {@code app/src/test/resources}:
+ * <p>Real version 6 captures from a Watch S5 check compatibility with authentic data. Each one is an
+ * exact on-device payload (CRC32 verified), published with the consent of the person who recorded it:
  * <ul>
- *   <li>{@code xiaomi-sleep-details-v6-327min.bin}: 28 stage intervals, 327 minutes.</li>
+ *   <li>{@code xiaomi-sleep-details-v6-327min.bin}: 28 stage intervals, 327 minutes, one snapshot.</li>
  *   <li>{@code xiaomi-sleep-details-v6-487min-cross-midnight.bin}: 43 stage intervals,
  *   487 minutes across midnight, including an intermediate type 17 snapshot packet.</li>
+ *   <li>{@code xiaomi-sleep-details-v6-507min.bin}: 35 stage intervals, 507 minutes, intermediate
+ *   snapshots and an RR packet right after a type 0x13 packet.</li>
  * </ul>
- * Both files are exact on-device payloads (CRC32 verified) containing only timestamps
- * and sensor data - no bluetooth addresses or other personal identifiers.
+ *
+ * <p>Synthetic version 6 files cover controlled scenarios and edge cases. They follow the layout
+ * measured on 50 real Watch S5 files (header bitmap DF 00 10, in-bed metadata, zeroed 24-byte block,
+ * heart rate series, packet framing, type 0x13 packets, leading empty type 17 packets, cumulative
+ * type 17 snapshots, CRC32), but use fictitious dates (2031), constant sensor payloads and rule-based
+ * hypnograms:
+ * <ul>
+ *   <li>{@code xiaomi-sleep-details-v6-synthetic-single-snapshot.bin}: 236 minutes, one snapshot.</li>
+ *   <li>{@code xiaomi-sleep-details-v6-synthetic-cross-midnight.bin}: 397 minutes across UTC midnight,
+ *   leading empty snapshot, one revised intermediate snapshot, two awake segments.</li>
+ *   <li>{@code xiaomi-sleep-details-v6-synthetic-three-snapshots.bin}: 391 minutes, three cumulative
+ *   snapshots with revised boundaries.</li>
+ *   <li>{@code xiaomi-sleep-details-v6-synthetic-nap-summary-only.bin}: 95-minute nap with type 16
+ *   summaries only and no stages.</li>
+ * </ul>
  */
 public class SleepDetailsParserTest extends TestBase {
     // Stage values stored in XiaomiSleepStageSample, see SleepDetailsParser.decodeStage
@@ -260,26 +276,9 @@ public class SleepDetailsParserTest extends TestBase {
         final int bedTime = 1788661320; // 2026-09-06 04:22:00 CEST
         final int wakeupTime = 1788680940; // 2026-09-06 09:49:00 CEST
 
-        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
-
-        final List<XiaomiSleepStageSample> stages = orderedStages();
-        assertEquals(28, stages.size());
-
-        final Map<Integer, Long> minutes = minutesByStage(stages, wakeupTime * 1000L);
-        assertEquals(215L, (long) minutes.getOrDefault(STAGE_LIGHT, 0L));
-        assertEquals(71L, (long) minutes.getOrDefault(STAGE_DEEP, 0L));
-        assertEquals(41L, (long) minutes.getOrDefault(STAGE_REM, 0L));
-        assertEquals(0L, (long) minutes.getOrDefault(STAGE_AWAKE, 0L));
-        assertEquals(327L, minutes.values().stream().mapToLong(Long::longValue).sum());
-
-        assertEquals(bedTime * 1000L, stages.get(0).getTimestamp());
-
-        final XiaomiSleepTimeSample summary = singleSummary();
-        assertEquals(bedTime * 1000L, summary.getTimestamp());
-        assertEquals(Long.valueOf(wakeupTime * 1000L), summary.getWakeupTime());
         // bedTime2 in capture is 1788660960 (04:16:00, 6 minutes before bedTime)
-        assertEquals(Long.valueOf(1788660960L * 1000L), summary.getIntoBedTime());
-        assertTrue(summary.getIsAwake()); // isAwake byte is 1 in the capture
+        assertRealSession(bytes, bedTime, wakeupTime, 1788660960, 28,
+                215, 71, 41, 0, 24452, 203);
     }
 
     @Test
@@ -289,28 +288,11 @@ public class SleepDetailsParserTest extends TestBase {
         final int bedTime = 1788730680; // 2026-09-06 23:38:00 CEST
         final int wakeupTime = 1788759900; // 2026-09-07 07:45:00 CEST
 
-        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
-
         // The file carries an intermediate type 17 snapshot plus the final packet;
-        // overlapping samples replace each other, leaving the 43 final intervals
-        final List<XiaomiSleepStageSample> stages = orderedStages();
-        assertEquals(43, stages.size());
-
-        final Map<Integer, Long> minutes = minutesByStage(stages, wakeupTime * 1000L);
-        assertEquals(262L, (long) minutes.getOrDefault(STAGE_LIGHT, 0L));
-        assertEquals(119L, (long) minutes.getOrDefault(STAGE_DEEP, 0L));
-        assertEquals(90L, (long) minutes.getOrDefault(STAGE_REM, 0L));
-        assertEquals(16L, (long) minutes.getOrDefault(STAGE_AWAKE, 0L));
-        assertEquals(487L, minutes.values().stream().mapToLong(Long::longValue).sum());
-
-        assertEquals(bedTime * 1000L, stages.get(0).getTimestamp());
-
-        final XiaomiSleepTimeSample summary = singleSummary();
-        assertEquals(bedTime * 1000L, summary.getTimestamp());
-        assertEquals(Long.valueOf(wakeupTime * 1000L), summary.getWakeupTime());
+        // only the 43 final intervals may be stored.
         // bedTime2 in capture is 1788730140 (23:29:00, 9 minutes before bedTime)
-        assertEquals(Long.valueOf(1788730140L * 1000L), summary.getIntoBedTime());
-        assertTrue(summary.getIsAwake()); // isAwake byte is 1 in the capture
+        assertRealSession(bytes, bedTime, wakeupTime, 1788730140, 43,
+                262, 119, 90, 16, 35270, 230);
     }
 
     @Test
@@ -320,35 +302,179 @@ public class SleepDetailsParserTest extends TestBase {
         final int bedTime = 1794779640; // 2026-11-15 22:54:00 CET
         final int wakeupTime = 1794810060; // 2026-11-16 07:21:00 CET
 
+        // The file carries intermediate type 17 snapshots (25 and 31 words) before the final 35-word
+        // snapshot: the final snapshot must supersede earlier checkpoints rather than accumulate.
+        // Its last RR packet follows a type 0x13 packet: 829 of the 38262 pulses come from it, and
+        // were lost when 0x13 was read with one data byte.
+        // bedTime2 in capture is 1794779400 (22:50:00, 4 minutes before bedTime)
+        assertRealSession(bytes, bedTime, wakeupTime, 1794779400, 35,
+                376, 85, 40, 6, 38262, 200);
+    }
+
+    /**
+     * Imports a real capture, checks the stored stages against its type 16 summary and the expected
+     * row counts, then imports it again and checks that every persisted row is unchanged.
+     */
+    private void assertRealSession(final byte[] bytes, final int bedTime, final int wakeupTime, final int goBedTime,
+                                   final int stageCount, final long light, final long deep, final long rem,
+                                   final long awake, final long heartPulses, final long respiratoryRates) {
         assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
 
         final List<XiaomiSleepStageSample> stages = orderedStages();
-        // The file carries intermediate type 17 snapshots (25 and 31 words) before the final 35-word snapshot.
-        // The final snapshot must supersede earlier checkpoints rather than accumulate into SQLite.
-        assertEquals(35, stages.size());
+        assertEquals(stageCount, stages.size());
+        assertEquals(bedTime * 1000L, stages.get(0).getTimestamp());
 
         final Map<Integer, Long> minutes = minutesByStage(stages, wakeupTime * 1000L);
-        assertEquals(376L, (long) minutes.getOrDefault(STAGE_LIGHT, 0L));
-        assertEquals(85L, (long) minutes.getOrDefault(STAGE_DEEP, 0L));
-        assertEquals(40L, (long) minutes.getOrDefault(STAGE_REM, 0L));
-        assertEquals(6L, (long) minutes.getOrDefault(STAGE_AWAKE, 0L));
-        assertEquals(507L, minutes.values().stream().mapToLong(Long::longValue).sum());
+        assertEquals(light, (long) minutes.getOrDefault(STAGE_LIGHT, 0L));
+        assertEquals(deep, (long) minutes.getOrDefault(STAGE_DEEP, 0L));
+        assertEquals(rem, (long) minutes.getOrDefault(STAGE_REM, 0L));
+        assertEquals(awake, (long) minutes.getOrDefault(STAGE_AWAKE, 0L));
+        assertEquals((wakeupTime - bedTime) / 60L, minutes.values().stream().mapToLong(Long::longValue).sum());
+
+        // The type 16 summary of the device agrees with the stored stages
+        final XiaomiSleepTimeSample summary = singleSummary();
+        assertEquals(bedTime * 1000L, summary.getTimestamp());
+        assertEquals(Long.valueOf(wakeupTime * 1000L), summary.getWakeupTime());
+        assertEquals(Long.valueOf(goBedTime * 1000L), summary.getIntoBedTime());
+        assertTrue(summary.getIsAwake()); // isAwake byte is 1 in the capture
+        assertEquals(Integer.valueOf((int) (light + deep + rem)), summary.getTotalDuration());
+        assertEquals(Integer.valueOf((int) light), summary.getLightSleepDuration());
+        assertEquals(Integer.valueOf((int) deep), summary.getDeepSleepDuration());
+        assertEquals(Integer.valueOf((int) rem), summary.getRemSleepDuration());
+        assertEquals(Integer.valueOf((int) awake), summary.getAwakeDuration());
+
+        assertEquals(heartPulses, daoSession.getHeartPulseSampleDao().count());
+        assertEquals(respiratoryRates, daoSession.getGenericRespiratoryRateSampleDao().count());
+
+        // Reprocessing the same file must be strictly idempotent, row by row
+        final String state = persistedState();
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
+        assertEquals(state, persistedState());
+    }
+
+    @Test
+    public void v6SyntheticCaptureSingleSnapshot() throws IOException {
+        final byte[] bytes = readResource("xiaomi-sleep-details-v6-synthetic-single-snapshot.bin");
+
+        final int bedTime = 1930365000;
+        final int wakeupTime = 1930379160; // 236 minutes later
+
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
+
+        final List<XiaomiSleepStageSample> stages = orderedStages();
+        assertEquals(13, stages.size());
+
+        final Map<Integer, Long> minutes = minutesByStage(stages, wakeupTime * 1000L);
+        assertEquals(116L, (long) minutes.getOrDefault(STAGE_LIGHT, 0L));
+        assertEquals(72L, (long) minutes.getOrDefault(STAGE_DEEP, 0L));
+        assertEquals(48L, (long) minutes.getOrDefault(STAGE_REM, 0L));
+        assertEquals(0L, (long) minutes.getOrDefault(STAGE_AWAKE, 0L));
+        assertEquals(236L, minutes.values().stream().mapToLong(Long::longValue).sum());
 
         assertEquals(bedTime * 1000L, stages.get(0).getTimestamp());
 
         final XiaomiSleepTimeSample summary = singleSummary();
         assertEquals(bedTime * 1000L, summary.getTimestamp());
         assertEquals(Long.valueOf(wakeupTime * 1000L), summary.getWakeupTime());
-        // bedTime2 in capture is 1794779400 (22:50:00, 4 minutes before bedTime)
-        assertEquals(Long.valueOf(1794779400L * 1000L), summary.getIntoBedTime());
+        assertEquals(Long.valueOf((bedTime - 420) * 1000L), summary.getIntoBedTime()); // goBedTime, 7 minutes earlier
+        assertEquals(Integer.valueOf(236), summary.getTotalDuration());
+        assertTrue(summary.getIsAwake());
+    }
+
+    @Test
+    public void v6SyntheticCaptureCrossMidnight() throws IOException {
+        final byte[] bytes = readResource("xiaomi-sleep-details-v6-synthetic-cross-midnight.bin");
+
+        final int bedTime = 1930429800; // 22:30 UTC
+        final int wakeupTime = 1930453620; // 05:07 UTC next day
+
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
+
+        // Leading empty type 17 packet (timestamp long before bedtime), a revised intermediate snapshot
+        // (13 intervals) and the final one (23 intervals): only the final intervals are stored
+        final List<XiaomiSleepStageSample> stages = orderedStages();
+        assertEquals(23, stages.size());
+
+        final Map<Integer, Long> minutes = minutesByStage(stages, wakeupTime * 1000L);
+        assertEquals(185L, (long) minutes.getOrDefault(STAGE_LIGHT, 0L));
+        assertEquals(90L, (long) minutes.getOrDefault(STAGE_DEEP, 0L));
+        assertEquals(110L, (long) minutes.getOrDefault(STAGE_REM, 0L));
+        assertEquals(12L, (long) minutes.getOrDefault(STAGE_AWAKE, 0L));
+        assertEquals(397L, minutes.values().stream().mapToLong(Long::longValue).sum());
+
+        assertEquals(bedTime * 1000L, stages.get(0).getTimestamp());
+
+        final XiaomiSleepTimeSample summary = singleSummary();
+        assertEquals(bedTime * 1000L, summary.getTimestamp());
+        assertEquals(Long.valueOf(wakeupTime * 1000L), summary.getWakeupTime());
+        assertEquals(Long.valueOf((bedTime - 540) * 1000L), summary.getIntoBedTime());
+        assertEquals(Integer.valueOf(385), summary.getTotalDuration());
+        assertEquals(Integer.valueOf(12), summary.getAwakeDuration());
+        assertTrue(summary.getIsAwake());
+
+        // The RR packet right after the type 0x13 packet must be parsed too:
+        // 43 RR packets, each giving one resync pulse plus one pulse per interval
+        assertEquals(5143, daoSession.getHeartPulseSampleDao().count());
+    }
+
+    @Test
+    public void v6SyntheticCaptureThreeSnapshotsIsConsolidatedAndIdempotent() throws IOException {
+        final byte[] bytes = readResource("xiaomi-sleep-details-v6-synthetic-three-snapshots.bin");
+
+        final int bedTime = 1930955400;
+        final int wakeupTime = 1930978860; // 391 minutes later
+
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
+
+        // Cumulative snapshots of 13, 18 and 22 intervals with revised boundaries:
+        // the final snapshot must supersede the earlier ones rather than accumulate
+        final List<XiaomiSleepStageSample> stages = orderedStages();
+        assertEquals(22, stages.size());
+
+        final Map<Integer, Long> minutes = minutesByStage(stages, wakeupTime * 1000L);
+        assertEquals(185L, (long) minutes.getOrDefault(STAGE_LIGHT, 0L));
+        assertEquals(90L, (long) minutes.getOrDefault(STAGE_DEEP, 0L));
+        assertEquals(110L, (long) minutes.getOrDefault(STAGE_REM, 0L));
+        assertEquals(6L, (long) minutes.getOrDefault(STAGE_AWAKE, 0L));
+        assertEquals(391L, minutes.values().stream().mapToLong(Long::longValue).sum());
+
+        final XiaomiSleepTimeSample summary = singleSummary();
+        assertEquals(bedTime * 1000L, summary.getTimestamp());
+        assertEquals(Long.valueOf(wakeupTime * 1000L), summary.getWakeupTime());
+        assertEquals(Long.valueOf((bedTime - 240) * 1000L), summary.getIntoBedTime());
+        assertEquals(Integer.valueOf(385), summary.getTotalDuration());
         assertTrue(summary.getIsAwake());
 
         // Reprocessing the same file must be strictly idempotent
         assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
-        final List<XiaomiSleepStageSample> reprocessedStages = orderedStages();
-        assertEquals("Reprocessing must produce exactly 35 stage samples with no duplicates", 35, reprocessedStages.size());
-        final List<XiaomiSleepTimeSample> reprocessedSummaries = daoSession.getXiaomiSleepTimeSampleDao().loadAll();
-        assertEquals("Reprocessing must not duplicate summary", 1, reprocessedSummaries.size());
+        assertStagesEqual(stages, orderedStages());
+        assertSummaryEqual(summary, singleSummary());
+    }
+
+    @Test
+    public void v6SyntheticCaptureNapWithoutStagesPersistsSummary() throws IOException {
+        final byte[] bytes = readResource("xiaomi-sleep-details-v6-synthetic-nap-summary-only.bin");
+
+        final int bedTime = 1931010000;
+        final int wakeupTime = 1931015700; // 95 minutes later
+
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
+
+        // Only empty type 17 packets: no stage may be invented
+        assertEquals(0, orderedStages().size());
+
+        // The last type 16 summary (sleep duration only) must be stored for the session
+        final XiaomiSleepTimeSample summary = singleSummary();
+        assertEquals(bedTime * 1000L, summary.getTimestamp());
+        assertEquals(Long.valueOf(wakeupTime * 1000L), summary.getWakeupTime());
+        assertEquals(Long.valueOf((bedTime - 60) * 1000L), summary.getIntoBedTime());
+        assertEquals(Integer.valueOf(95), summary.getTotalDuration());
+        assertEquals(Integer.valueOf(0), summary.getDeepSleepDuration());
+        assertTrue(summary.getIsAwake());
+
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
+        assertEquals(0, orderedStages().size());
+        assertSummaryEqual(summary, singleSummary());
     }
 
     @Test
@@ -577,16 +703,16 @@ public class SleepDetailsParserTest extends TestBase {
 
     @Test
     public void v6OlderIntermediateFileDoesNotOverwriteFinalSession() {
-        final int bedTime = 1794779640; // 22:54
-        final int intermediateWakeup = 1794804300; // 05:45 (diff: 411 min = 24660 s)
-        final int finalWakeup = 1794810060; // 07:21 (diff: 507 min = 30420 s)
+        final int bedTime = 1700000000;
+        final int intermediateWakeup = bedTime + 400 * 60;
+        final int finalWakeup = bedTime + 480 * 60;
 
-        // Step 1: Import final file (5 segments matching 507 min, wakeup 07:21, isAwake = 1)
+        // Step 1: Import final file (5 segments matching 480 min, isAwake = 1)
         final byte[] finalBytes = v6File(
                 bedTime,
                 finalWakeup,
                 1,
-                new int[][]{{1, 100}, {2, 100}, {1, 100}, {3, 100}, {1, 107}}
+                new int[][]{{1, 100}, {2, 100}, {1, 100}, {3, 100}, {1, 80}}
         );
         assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), finalBytes));
         final List<XiaomiSleepStageSample> stagesBefore = orderedStages();
@@ -595,12 +721,12 @@ public class SleepDetailsParserTest extends TestBase {
         assertEquals(Long.valueOf(finalWakeup * 1000L), summaryBefore.getWakeupTime());
         assertTrue(summaryBefore.getIsAwake());
 
-        // Step 2: Later import of older intermediate file (4 segments matching 411 min, wakeup 05:45, isAwake = 0)
+        // Step 2: Later import of older intermediate file (4 segments matching 400 min, isAwake = 0)
         final byte[] intermediateBytes = v6File(
                 bedTime,
                 intermediateWakeup,
                 0,
-                new int[][]{{1, 100}, {2, 100}, {1, 100}, {3, 111}}
+                new int[][]{{1, 100}, {2, 100}, {1, 100}, {3, 100}}
         );
         assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), intermediateBytes));
 
