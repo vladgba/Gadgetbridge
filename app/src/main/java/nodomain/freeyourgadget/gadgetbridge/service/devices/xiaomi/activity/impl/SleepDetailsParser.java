@@ -60,7 +60,7 @@ public class SleepDetailsParser extends XiaomiActivityParser {
 
     /**
      * Package-private for unit tests: returns the buffer position reached after parsing all
-     * header sections (metadata, extended header, HR, SpO2, snore) and immediately prior
+     * header sections (metadata, extended header, optional sample series) and immediately prior
      * to parsing stage packets. Instance-scoped; not thread-shared.
      */
     int getStagePacketsOffset() {
@@ -145,18 +145,23 @@ public class SleepDetailsParser extends XiaomiActivityParser {
         sample.setIsAwake(isAwake == 1);
 
         if (fileId.getVersion() >= 5) {
-            // 9 bytes of unverified metadata. Layout observed in v5 and v6 bins:
-            //   off 0..3  u32 LE  unknown counter (no obvious correlation with sleep)
-            //   off 4     u8      always 0 (padding)
-            //   off 5..8  u32 LE  (wakeupTime - bedTime2) in seconds (redundant)
+            // 17 bytes of in-bed metadata. Checked on 50 version 6 files from a Watch S5:
+            //   u8      sleep efficiency in %, floor(100 * sleep minutes / in-bed duration) (48 of 50 files)
+            //   u32 LE  sleep latency in seconds, bedTime - goBedTime (48 of 50 files)
+            //   u32 LE  in-bed duration in seconds, wakeupTime - goBedTime
+            //   u32 LE  goBedTime, when the user went to bed (before falling asleep)
+            //   u32 LE  leaveBedTime, equal to wakeupTime
+            // Version 5 uses the same 17 bytes; only the in-bed duration was checked there.
             if (buf.remaining() < 17) {
                 LOG.warn("Truncated sleep details version {} metadata header", fileId.getVersion());
                 return false;
             }
-            buf.get(new byte[9]);
-            final int bedTime2 = buf.getInt(); // around ~30 min before bedTime, is previous one fall asleep time?
-            final int wakeupTime2 = buf.getInt(); // == wakeupTime
-            intoBedTime = bedTime2 * 1000L;
+            final int sleepEfficiency = buf.get() & 0xff;
+            final int sleepLatency = buf.getInt();
+            final int inBedDuration = buf.getInt();
+            final int goBedTime = buf.getInt();
+            final int leaveBedTime = buf.getInt();
+            intoBedTime = goBedTime * 1000L;
             sample.setIntoBedTime(intoBedTime);
             if (version == 5) {
                 headerIdx += 5; // In v5 (2-byte header), Heart rate is at bit 9
@@ -164,57 +169,38 @@ public class SleepDetailsParser extends XiaomiActivityParser {
         }
 
         if (version >= 6) {
+            // 24 bytes, always present in version 6. Decoded on other Xiaomi devices (Smart Band 11,
+            // Smart Band 10 Pro) as a nightly HRV summary flagged by header bits 8..18. On the Watch S5
+            // those bits are clear and the 24 bytes are all zero (50 of 50 files). Not parsed.
             if (buf.remaining() < 24) {
                 LOG.warn("Truncated sleep details version 6 extended header");
                 return false;
             }
-            buf.get(new byte[24]); // 24-byte extended header block in v6 (Watch S5)
-            // In v6 (3-byte header): bit 19 = HR, bit 20 = SpO2, bit 21 = Snore
-            headerIdx = 19;
-        }
+            buf.get(new byte[24]);
 
-        // Heart rate samples
-        if (validData(header, headerIdx)) {
-            LOG.debug("Heart rate samples from offset {}", Integer.toHexString(buf.position()));
-            final int unit = buf.getShort(); // Time unit (i.e sample rate)
-            final int count = buf.getShort();
-
-            if (count > 0) {
-                // If version is less than 2 firstRecordTime is bedTime
-                if (fileId.getVersion() >= 2) {
-                    final int firstRecordTime = buf.getInt();
-                }
-
-                // Skip count samples - each sample is a u8
-                //   timestamp of each sample is firstRecordTime + (unit * index)
-                buf.position(buf.position() + count);
+            // Optional sample series, present only when their header bit is set:
+            //   bit 19: heart rate, u8 per sample (checked on the Watch S5)
+            //   bit 20: SpO₂, u8 per sample (reported on the Smart Band 11, never set on the Watch S5)
+            //   bit 21: u16 per sample, reported as an HRV series on the Smart Band 11 and Smart Band 10 Pro,
+            //           never set on the Watch S5
+            if (validData(header, 19) && !skipV6SampleSeries(buf, 1, "Heart rate")) {
+                return false;
             }
-        }
-        headerIdx++;
-
-        // SpO2 samples
-        if (validData(header, headerIdx)) {
-            LOG.debug("SpO₂ samples from offset {}", Integer.toHexString(buf.position()));
-            final int unit = buf.getShort(); // Time unit (i.e sample rate)
-            final int count = buf.getShort();
-
-            if (count > 0) {
-                // If version is less than 2 firstRecordTime is bedTime
-                if (fileId.getVersion() >= 2) {
-                    final int firstRecordTime = buf.getInt();
-                }
-
-                // Skip count samples - each sample is a u8
-                //   timestamp of each sample is firstRecordTime + (unit * index)
-                buf.position(buf.position() + count);
+            if (validData(header, 20) && !skipV6SampleSeries(buf, 1, "SpO₂")) {
+                return false;
             }
-        }
-        headerIdx++;
-
-        // snore samples
-        if (fileId.getVersion() >= 3) {
+            if (validData(header, 21) && !skipV6SampleSeries(buf, 2, "Bit 21")) {
+                return false;
+            }
+            // Bits 22 and 23 have not been seen set on any device (bit 22 might be snore samples),
+            // so their size is unknown: leave them to the packet header scan below.
+            if (validData(header, 22) || validData(header, 23)) {
+                LOG.debug("Unknown sleep details version 6 sample series in header {}", GB.hexdump(header));
+            }
+        } else {
+            // Heart rate samples
             if (validData(header, headerIdx)) {
-                LOG.debug("Snore level samples from offset {}", Integer.toHexString(buf.position()));
+                LOG.debug("Heart rate samples from offset {}", Integer.toHexString(buf.position()));
                 final int unit = buf.getShort(); // Time unit (i.e sample rate)
                 final int count = buf.getShort();
 
@@ -224,12 +210,52 @@ public class SleepDetailsParser extends XiaomiActivityParser {
                         final int firstRecordTime = buf.getInt();
                     }
 
-                    // Skip count samples - each sample is a float
+                    // Skip count samples - each sample is a u8
                     //   timestamp of each sample is firstRecordTime + (unit * index)
-                    buf.position(buf.position() + count * 4);
+                    buf.position(buf.position() + count);
                 }
             }
             headerIdx++;
+
+            // SpO2 samples
+            if (validData(header, headerIdx)) {
+                LOG.debug("SpO₂ samples from offset {}", Integer.toHexString(buf.position()));
+                final int unit = buf.getShort(); // Time unit (i.e sample rate)
+                final int count = buf.getShort();
+
+                if (count > 0) {
+                    // If version is less than 2 firstRecordTime is bedTime
+                    if (fileId.getVersion() >= 2) {
+                        final int firstRecordTime = buf.getInt();
+                    }
+
+                    // Skip count samples - each sample is a u8
+                    //   timestamp of each sample is firstRecordTime + (unit * index)
+                    buf.position(buf.position() + count);
+                }
+            }
+            headerIdx++;
+
+            // snore samples
+            if (fileId.getVersion() >= 3) {
+                if (validData(header, headerIdx)) {
+                    LOG.debug("Snore level samples from offset {}", Integer.toHexString(buf.position()));
+                    final int unit = buf.getShort(); // Time unit (i.e sample rate)
+                    final int count = buf.getShort();
+
+                    if (count > 0) {
+                        // If version is less than 2 firstRecordTime is bedTime
+                        if (fileId.getVersion() >= 2) {
+                            final int firstRecordTime = buf.getInt();
+                        }
+
+                        // Skip count samples - each sample is a float
+                        //   timestamp of each sample is firstRecordTime + (unit * index)
+                        buf.position(buf.position() + count * 4);
+                    }
+                }
+                headerIdx++;
+            }
         }
 
         final Map<Long, List<XiaomiSleepStageSample>> sessionStages = new LinkedHashMap<>();
@@ -567,6 +593,30 @@ public class SleepDetailsParser extends XiaomiActivityParser {
         }
 
         return persistSuccess;
+    }
+
+    /**
+     * Skips one optional version 6 sample series: u16 time unit, u16 sample count and, when the
+     * count is not zero, a u32 first record timestamp followed by the samples.
+     */
+    private static boolean skipV6SampleSeries(final ByteBuffer buf, final int sampleSize, final String name) {
+        if (buf.remaining() < 4) {
+            LOG.warn("Truncated sleep details version 6 {} samples", name);
+            return false;
+        }
+        LOG.debug("{} samples from offset {}", name, Integer.toHexString(buf.position()));
+        buf.getShort(); // time unit (i.e. sample rate)
+        final int count = buf.getShort() & 0xffff;
+        if (count == 0) {
+            return true;
+        }
+        final long length = 4L + (long) count * sampleSize;
+        if (buf.remaining() < length) {
+            LOG.warn("Truncated sleep details version 6 {} samples: {} declared", name, count);
+            return false;
+        }
+        buf.position(buf.position() + (int) length);
+        return true;
     }
 
     /**

@@ -192,9 +192,11 @@ public class SleepDetailsParserTest extends TestBase {
         buf.putInt(1700000000); // bedTime
         buf.putInt(1700000000 + 3600); // wakeupTime
         buf.put((byte) 80); // sleep quality
-        buf.put(new byte[9]); // 9-byte metadata
-        buf.putInt(1700000000); // bedTime2 (intoBedTime)
-        buf.putInt(1700000000 + 3600); // wakeupTime2
+        buf.put((byte) 100); // sleep efficiency
+        buf.putInt(0); // sleep latency
+        buf.putInt(3600); // in-bed duration
+        buf.putInt(1700000000); // goBedTime (intoBedTime)
+        buf.putInt(1700000000 + 3600); // leaveBedTime
         buf.putShort((short) 60); // only 2 of the 24 extended-header bytes present
 
         assertFalse(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, 1700000000), trim(buf)));
@@ -924,10 +926,11 @@ public class SleepDetailsParserTest extends TestBase {
     }
 
     @Test
-    public void v6HeaderWithSnore() {
+    public void v6HeaderWithBit21SeriesConsumesU16Samples() {
         final int bedTime = 1700000000;
         final int wakeupTime = bedTime + 60 * 60;
-        // headerByte2 = 0x14 -> bit 19 (0x10) and bit 21 (0x04) set (HR + Snore)
+        // headerByte2 = 0x14 -> bit 19 (0x10) and bit 21 (0x04) set. Bit 21 is reported as a u16 HRV
+        // series on the Smart Band 11 and Smart Band 10 Pro; it was never seen set on the Watch S5.
         final ByteBuffer buf = v6Header(bedTime, wakeupTime, 1, (byte) 0x14);
         buf.order(ByteOrder.LITTLE_ENDIAN);
         // HR block (12 bytes)
@@ -935,21 +938,145 @@ public class SleepDetailsParserTest extends TestBase {
         buf.putShort((short) 4);  // count
         buf.putInt(bedTime);      // firstRecordTime
         buf.put(new byte[]{70, 75, 72, 71}); // 4 HR samples
-        // Snore block (16 bytes: 8 bytes metadata + 2 * 4 bytes float)
-        buf.putShort((short) 60); // unit
-        buf.putShort((short) 2);  // count
-        buf.putInt(bedTime);      // firstRecordTime
-        buf.putFloat(12.5f);      // sample 1
-        buf.putFloat(14.0f);      // sample 2
+        // Bit 21 block (12 bytes: 8 bytes metadata + 2 u16 samples), canary magic bytes as samples
+        buf.putShort((short) 600); // unit
+        buf.putShort((short) 2);   // count
+        buf.putInt(bedTime);       // firstRecordTime
+        buf.put(new byte[]{(byte) 0xfb, (byte) 0xfa, (byte) 0xfc, (byte) 0xff}); // canary
         appendStagePacket(buf, bedTime, new int[][]{{1, 60}});
         final byte[] bytes = withCrc(trim(buf));
 
         final SleepDetailsParser parser = new SleepDetailsParser();
         assertTrue(parser.parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
-        // Offset: 62 (v6 header) + 12 (HR) + 16 (Snore) = 90
-        assertEquals(90, parser.getStagePacketsOffset());
+        // Offset: 62 (v6 header) + 12 (HR) + 12 (bit 21, 2 x u16) = 86
+        assertEquals(86, parser.getStagePacketsOffset());
         assertEquals(1, orderedStages().size());
         assertEquals(Long.valueOf(wakeupTime * 1000L), singleSummary().getWakeupTime());
+    }
+
+    @Test
+    public void v6HeaderWithHrvSummaryBitsAndAllKnownSeries() {
+        final int bedTime = 1700000000;
+        final int wakeupTime = bedTime + 60 * 60;
+        // Bitmap DF FF FC as reported on the Smart Band 11: bits 8..18 (24-byte block), 19, 20 and 21 set
+        final byte[] block = new byte[24];
+        for (int i = 0; i < block.length; i++) {
+            block[i] = (byte) (0x21 + i); // non-zero content must not shift the following offsets
+        }
+        final ByteBuffer buf = v6Header(bedTime, wakeupTime, 1, (byte) 0xff, (byte) 0xfc, block);
+        buf.order(ByteOrder.LITTLE_ENDIAN);
+        buf.putShort((short) 60).putShort((short) 2).putInt(bedTime).put(new byte[]{60, 61}); // HR, 10 bytes
+        buf.putShort((short) 60).putShort((short) 3).putInt(bedTime).put(new byte[]{97, 96, 98}); // SpO2, 11 bytes
+        buf.putShort((short) 600).putShort((short) 1).putInt(bedTime).putShort((short) 33); // bit 21, 10 bytes
+        appendStagePacket(buf, bedTime, new int[][]{{1, 30}, {2, 30}});
+        final byte[] bytes = withCrc(trim(buf));
+
+        final SleepDetailsParser parser = new SleepDetailsParser();
+        assertTrue(parser.parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
+        assertEquals(62 + 10 + 11 + 10, parser.getStagePacketsOffset());
+        assertEquals(2, orderedStages().size());
+        assertEquals(Long.valueOf(wakeupTime * 1000L), singleSummary().getWakeupTime());
+    }
+
+    @Test
+    public void v6HeaderWithUnknownBit22SeriesIsLeftToPacketScan() {
+        final int bedTime = 1700000000;
+        final int wakeupTime = bedTime + 60 * 60;
+        // headerByte2 = 0x12 -> bit 19 and bit 22 set. Bit 22 was never seen set, its sample size is
+        // unknown, so the parser must not guess it and find the stage packet by scanning instead.
+        final ByteBuffer buf = v6Header(bedTime, wakeupTime, 1, (byte) 0x12);
+        buf.order(ByteOrder.LITTLE_ENDIAN);
+        buf.putShort((short) 60).putShort((short) 2).putInt(bedTime).put(new byte[]{60, 61}); // HR, 10 bytes
+        buf.putShort((short) 60).putShort((short) 3).putInt(bedTime); // bit 22 series, 3 floats
+        buf.putFloat(1.5f).putFloat(0.0f).putFloat(2.5f);
+        appendStagePacket(buf, bedTime, new int[][]{{1, 30}, {3, 30}});
+        final byte[] bytes = withCrc(trim(buf));
+
+        final SleepDetailsParser parser = new SleepDetailsParser();
+        assertTrue(parser.parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
+        assertEquals(62 + 10, parser.getStagePacketsOffset());
+        assertEquals(2, orderedStages().size());
+        assertEquals(Long.valueOf(wakeupTime * 1000L), singleSummary().getWakeupTime());
+    }
+
+    // Unknown bit 22 / 23 data is crossed by the packet header scan, as for every version. The tests
+    // below put a fake packet magic in that data and record what the scan does with it.
+
+    @Test
+    public void v6FakeFlagOnlyPacketInUnknownSeriesIsSkipped() {
+        final int bedTime = 1700000000;
+        final ByteBuffer buf = v6HeaderWithUnknownBit22Data(bedTime);
+        appendPacket(buf, bedTime, 0x02, 1, new byte[0]); // fake flag-only packet
+        buf.put((byte) 0x05);
+        appendStagePacket(buf, bedTime, new int[][]{{1, 30}, {3, 30}});
+
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), withCrc(trim(buf))));
+        assertStageTimestamps(bedTime, 0, 30);
+    }
+
+    @Test
+    public void v6FakeStagePacketInUnknownSeriesForAnotherTimestampIsNotStored() {
+        final int bedTime = 1700000000;
+        final ByteBuffer buf = v6HeaderWithUnknownBit22Data(bedTime);
+        appendPacket(buf, bedTime - 12345, 17, 4, new byte[]{0x10, 0x05, 0x20, 0x05}); // fake type 17
+        appendStagePacket(buf, bedTime, new int[][]{{1, 30}, {3, 30}});
+
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), withCrc(trim(buf))));
+        assertStageTimestamps(bedTime, 0, 30);
+    }
+
+    @Test
+    public void v6FakePacketInUnknownSeriesHidingTheStagePacketLosesItsStages() {
+        final int bedTime = 1700000000;
+        final ByteBuffer buf = v6HeaderWithUnknownBit22Data(bedTime);
+        appendPacket(buf, bedTime, 0x30, 20, new byte[0]); // fake packet whose data covers the real one
+        appendStagePacket(buf, bedTime, new int[][]{{1, 30}, {3, 30}});
+
+        // The stage packet is lost, the summary is kept
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), withCrc(trim(buf))));
+        assertEquals(0, orderedStages().size());
+        assertEquals(bedTime * 1000L, singleSummary().getTimestamp());
+    }
+
+    @Test
+    public void v6FakePacketInUnknownSeriesPastTheEndIsReportedAsFailure() {
+        final int bedTime = 1700000000;
+        final ByteBuffer buf = v6HeaderWithUnknownBit22Data(bedTime);
+        appendPacket(buf, bedTime, 0x30, 0x7fff, new byte[0]); // fake packet longer than the file
+        appendStagePacket(buf, bedTime, new int[][]{{1, 30}, {3, 30}});
+
+        // Same handling as a truncated file: failure reported, summary of the new session kept, no stage
+        assertFalse(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), withCrc(trim(buf))));
+        assertEquals(0, orderedStages().size());
+        assertEquals(bedTime * 1000L, singleSummary().getTimestamp());
+    }
+
+    /**
+     * Version 6 header with heart rate (bit 19) and an unknown bit 22 series, followed by a few bytes of
+     * that series. The caller appends the rest of the unknown data and the packets.
+     */
+    private static ByteBuffer v6HeaderWithUnknownBit22Data(final int bedTime) {
+        final ByteBuffer buf = v6Header(bedTime, bedTime + 60 * 60, 1, (byte) 0x12);
+        buf.order(ByteOrder.LITTLE_ENDIAN);
+        buf.putShort((short) 60).putShort((short) 0); // heart rate, no samples
+        buf.putShort((short) 60).putShort((short) 4).putInt(bedTime); // bit 22 series header
+        buf.put(new byte[]{0x01, 0x02});
+        return buf;
+    }
+
+    @Test
+    public void v6TruncatedSampleSeriesIsRejected() {
+        final int bedTime = 1700000000;
+        final ByteBuffer buf = v6Header(bedTime, bedTime + 60 * 60, 1);
+        buf.order(ByteOrder.LITTLE_ENDIAN);
+        buf.putShort((short) 60);
+        buf.putShort((short) 500); // declares 500 heart rate samples
+        buf.putInt(bedTime);
+        buf.put(new byte[]{60, 61, 62});
+        final byte[] bytes = withCrc(trim(buf));
+
+        assertFalse(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
+        assertEquals(0, daoSession.getXiaomiSleepTimeSampleDao().count());
     }
 
     @Test
@@ -1475,6 +1602,11 @@ public class SleepDetailsParserTest extends TestBase {
     }
 
     private static ByteBuffer v6Header(final int bedTime, final int wakeupTime, final int isAwake, final byte headerByte2) {
+        return v6Header(bedTime, wakeupTime, isAwake, (byte) 0x00, headerByte2, new byte[24]);
+    }
+
+    private static ByteBuffer v6Header(final int bedTime, final int wakeupTime, final int isAwake,
+                                       final byte headerByte1, final byte headerByte2, final byte[] block24) {
         final ByteBuffer buf = ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN);
         buf.putInt(bedTime); // fileId timestamp
         buf.put((byte) 8); // timezone, 15-minute blocks
@@ -1483,19 +1615,22 @@ public class SleepDetailsParserTest extends TestBase {
         buf.put((byte) 0); // padding
         // 3-byte section bitmask:
         // byte 0: 0xdf (bit 3 sleep quality set)
-        // byte 1: 0x00
-        // byte 2: headerByte2 (bit 19 heart rate = 0x10, bit 20 SpO2 = 0x08, bit 21 Snore = 0x04)
+        // byte 1: headerByte1 (bits 8..15, 24-byte block fields; 0x00 on the Watch S5)
+        // byte 2: headerByte2 (bits 16..18 block fields, bit 19 heart rate = 0x10, bit 20 SpO2 = 0x08,
+        //         bit 21 u16 series = 0x04, bit 22 unknown series = 0x02)
         buf.put((byte) 0xdf);
-        buf.put((byte) 0x00);
+        buf.put(headerByte1);
         buf.put(headerByte2);
         buf.put((byte) isAwake);
         buf.putInt(bedTime);
         buf.putInt(wakeupTime);
         buf.put((byte) 80); // sleep quality, consumed when bit 3 is set
-        buf.put(new byte[9]); // 9-byte metadata
-        buf.putInt(bedTime); // bedTime2 (intoBedTime)
-        buf.putInt(wakeupTime); // wakeupTime2
-        buf.put(new byte[24]); // unknown extended header, all zeros in the seen v6 files
+        buf.put((byte) 100); // sleep efficiency
+        buf.putInt(0); // sleep latency
+        buf.putInt(wakeupTime - bedTime); // in-bed duration
+        buf.putInt(bedTime); // goBedTime (intoBedTime)
+        buf.putInt(wakeupTime); // leaveBedTime
+        buf.put(block24); // 24-byte block, all zeros on the Watch S5
         return buf;
     }
 
