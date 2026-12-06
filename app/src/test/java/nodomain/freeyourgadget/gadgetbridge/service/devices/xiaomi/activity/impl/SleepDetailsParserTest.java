@@ -1241,6 +1241,55 @@ public class SleepDetailsParserTest extends TestBase {
         assertStageTimestamps(bedTime, 0, 30);
     }
 
+    @Test
+    public void v6FlagOnlyPacket0x13DoesNotHideNextPacket() {
+        final int bedTime = 1700000000;
+        final int wakeupTime = bedTime + 60 * 60;
+        final ByteBuffer buf = v6Header(bedTime, wakeupTime, 1);
+        buf.order(ByteOrder.LITTLE_ENDIAN);
+        buf.putShort((short) 60); // HR unit
+        buf.putShort((short) 0);  // HR count = 0
+        // Type 0x13 declares 1 data byte but carries none, as in the Watch S5 files
+        appendPacket(buf, bedTime * 1_000_000_000L, 0x13, 1, new byte[0]);
+        // RR intervals packet (timestamp in ms): 5 intervals of 1000 ms
+        appendPacket(buf, bedTime * 1000L, 0x01, 5, new byte[]{100, 100, 100, 100, 100});
+        appendStagePacket(buf, bedTime, new int[][]{{1, 60}});
+        final byte[] bytes = withCrc(trim(buf));
+
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
+        // 1 resync pulse at the packet timestamp + 5 pulses
+        assertEquals(6, daoSession.getHeartPulseSampleDao().count());
+        assertEquals(1, orderedStages().size());
+    }
+
+    @Test
+    public void v5Packet0x13KeepsItsDataByte() {
+        // Type 0x13 is only treated as data-less from version 6; earlier versions are unchanged
+        final int bedTime = 1700000000;
+        final int wakeupTime = bedTime + 30 * 60;
+
+        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        writeFileId(out, 5, bedTime);
+        out.write(0); // padding
+        out.write(0x00);
+        out.write(0x00);
+        out.write(1); // isAwake
+        writeIntLE(out, bedTime);
+        writeIntLE(out, wakeupTime);
+        out.write(new byte[17], 0, 17); // in-bed metadata
+        final ByteBuffer packets = framedPacketBuffer();
+        appendPacket(packets, bedTime * 1_000_000_000L, 0x13, 1, new byte[]{0x42});
+        appendPacket(packets, bedTime * 1000L, 0x01, 3, new byte[]{100, 100, 100});
+        appendStagePacket(packets, bedTime, new int[][]{{1, 30}});
+        final byte[] packetBytes = trim(packets);
+        out.write(packetBytes, 0, packetBytes.length);
+        appendCrc(out);
+
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(5, bedTime), out.toByteArray()));
+        assertEquals(4, daoSession.getHeartPulseSampleDao().count());
+        assertEquals(1, orderedStages().size());
+    }
+
     private XiaomiActivityFileId sleepFileId(final int version, final int timestampSeconds) {
         return new XiaomiActivityFileId(
                 new Date(timestampSeconds * 1000L),

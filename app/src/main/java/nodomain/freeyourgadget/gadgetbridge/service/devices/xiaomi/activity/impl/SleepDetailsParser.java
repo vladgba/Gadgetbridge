@@ -267,7 +267,10 @@ public class SleepDetailsParser extends XiaomiActivityParser {
                 //  - Summary = 16,
                 //  - Stages = 17
 
-                if (type == 0x2 || type == 0x3 || type == 0x9 || type == 0xc || type == 0xd || type == 0xe || type == 0xf || type == 0x12) {
+                // In version 6, type 0x13 declares a data length of 1 but carries no data (50 Watch S5 files
+                // only align on the next packet when it is skipped). Not observed in earlier versions.
+                if (type == 0x2 || type == 0x3 || type == 0x9 || type == 0xc || type == 0xd || type == 0xe || type == 0xf || type == 0x12
+                        || (version >= 6 && type == 0x13)) {
                     // the bytes reserved for the data length are believed to be flags, as they
                     // do not actually have any data following the headers
                     continue;
