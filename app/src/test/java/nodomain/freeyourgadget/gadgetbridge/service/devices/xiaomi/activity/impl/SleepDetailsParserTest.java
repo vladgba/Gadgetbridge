@@ -1543,6 +1543,80 @@ public class SleepDetailsParserTest extends TestBase {
         assertEquals(1, orderedStages().size());
     }
 
+    // Smart Band 10 Pro: synthetic files that keep the structure of real captures (header bitmap,
+    // always-present quality byte, packet order and framing, series slot grid, CRC32) with invented
+    // values and dates in 2031.
+
+    @Test
+    public void v6Band10ProNightWithHrvOffHasQualityByteWithoutItsBit() throws IOException {
+        // Bitmap C3 00 10, recorded with HRV measurement off: quality bit 3 is clear, yet the quality
+        // byte is present. The 24-byte HRV block is present and all zero, and only bit 19 (HR) is set.
+        final byte[] bytes = readResource("xiaomi-sleep-details-v6-synthetic-band10pro-hrv-off.bin");
+        final int bedTime = 1931549040;
+        final int wakeupTime = 1931573880; // 414 minutes later
+        assertBand10ProSession(bytes, bedTime, wakeupTime, bedTime - 300, 15, 305, 98, 0, 11);
+    }
+
+    @Test
+    public void v6Band10ProNightWithHrvOnAndSpo2Off() throws IOException {
+        // Bitmap DF FF F4: HR series (bit 19, u8 every 60 s) and HRV series (bit 21, u16 every 600 s),
+        // no SpO2 (bit 20). Three cumulative snapshots, the first one empty with a stale timestamp.
+        final byte[] bytes = readResource("xiaomi-sleep-details-v6-synthetic-band10pro-hrv-on.bin");
+        final int bedTime = 1931636640;
+        final int wakeupTime = 1931663640; // 450 minutes later
+        assertBand10ProSession(bytes, bedTime, wakeupTime, bedTime - 480, 22, 253, 93, 96, 8);
+    }
+
+    @Test
+    public void v6Band10ProNapWithHrvSeriesAndNoStages() throws IOException {
+        // Bitmap DF FF F4 with the quality bit set; one type 16 summary, one empty type 17 packet
+        final byte[] bytes = readResource("xiaomi-sleep-details-v6-synthetic-band10pro-nap.bin");
+        final int bedTime = 1931628720;
+        final int wakeupTime = 1931630460; // 29 minutes later
+
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
+        assertEquals(0, orderedStages().size());
+
+        final XiaomiSleepTimeSample summary = singleSummary();
+        assertEquals(bedTime * 1000L, summary.getTimestamp());
+        assertEquals(Long.valueOf(wakeupTime * 1000L), summary.getWakeupTime());
+        assertEquals(Long.valueOf((bedTime - 180) * 1000L), summary.getIntoBedTime());
+        assertEquals(Integer.valueOf(29), summary.getTotalDuration());
+        assertTrue(summary.getIsAwake());
+    }
+
+    private void assertBand10ProSession(final byte[] bytes, final int bedTime, final int wakeupTime, final int goBedTime,
+                                        final int stageCount, final long light, final long deep, final long rem,
+                                        final long awake) {
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
+
+        final List<XiaomiSleepStageSample> stages = orderedStages();
+        assertEquals(stageCount, stages.size());
+        assertEquals(bedTime * 1000L, stages.get(0).getTimestamp());
+
+        final Map<Integer, Long> minutes = minutesByStage(stages, wakeupTime * 1000L);
+        assertEquals(light, (long) minutes.getOrDefault(STAGE_LIGHT, 0L));
+        assertEquals(deep, (long) minutes.getOrDefault(STAGE_DEEP, 0L));
+        assertEquals(rem, (long) minutes.getOrDefault(STAGE_REM, 0L));
+        assertEquals(awake, (long) minutes.getOrDefault(STAGE_AWAKE, 0L));
+        assertEquals((wakeupTime - bedTime) / 60L, minutes.values().stream().mapToLong(Long::longValue).sum());
+
+        final XiaomiSleepTimeSample summary = singleSummary();
+        assertEquals(bedTime * 1000L, summary.getTimestamp());
+        assertEquals(Long.valueOf(wakeupTime * 1000L), summary.getWakeupTime());
+        assertEquals(Long.valueOf(goBedTime * 1000L), summary.getIntoBedTime());
+        assertTrue(summary.getIsAwake());
+        assertEquals(Integer.valueOf((int) (light + deep + rem)), summary.getTotalDuration());
+        assertEquals(Integer.valueOf((int) light), summary.getLightSleepDuration());
+        assertEquals(Integer.valueOf((int) deep), summary.getDeepSleepDuration());
+        assertEquals(Integer.valueOf((int) rem), summary.getRemSleepDuration());
+        assertEquals(Integer.valueOf((int) awake), summary.getAwakeDuration());
+
+        final String state = persistedState();
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
+        assertEquals(state, persistedState());
+    }
+
     private XiaomiActivityFileId sleepFileId(final int version, final int timestampSeconds) {
         return new XiaomiActivityFileId(
                 new Date(timestampSeconds * 1000L),
