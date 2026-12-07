@@ -116,7 +116,11 @@ public class SleepDetailsParser extends XiaomiActivityParser {
 
         int sleepQuality = -1;
         if (fileId.getVersion() >= 4) {
-            if (validData(header, headerIdx)) {
+            // In version 6 the quality byte is always present, even when its header bit 3 is clear:
+            // seen on a Smart Band 11 and on a Smart Band 10 Pro night recorded with HRV measurement
+            // off (bitmap C3 00 10). Skipping it shifted the rest of the header by one byte.
+            // Versions 4 and 5 keep reading it only when the bit is set.
+            if (version >= 6 || validData(header, headerIdx)) {
                 sleepQuality = buf.get() & 0xff;
             }
             headerIdx++;
