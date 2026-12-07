@@ -1585,6 +1585,45 @@ public class SleepDetailsParserTest extends TestBase {
         assertTrue(summary.getIsAwake());
     }
 
+    @Test
+    public void v6Band11FileWithQualityByteWithoutItsBit() throws IOException {
+        // Smart Band 11, synthetic file by @mortzzzz (labelled "nap" by its author, invented values):
+        // bitmap C0 FF FC, quality bit 3 clear but quality byte present, then the in-bed block, a
+        // non-zero 24-byte HRV block and HR, SpO2 and HRV series. Derived from the original
+        // sleep-v6-nap.bin by setting isAwake to 1 (the value of real final Band 11 files) and
+        // appending the CRC32 that real files carry.
+        final byte[] bytes = readResource("xiaomi-sleep-details-v6-synthetic-band11-nap.bin");
+        final int bedTime = 1700000000;
+        final int wakeupTime = 1700028800; // 480 minutes later
+
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
+
+        final List<XiaomiSleepStageSample> stages = orderedStages();
+        assertEquals(2, stages.size());
+        assertEquals(bedTime * 1000L, stages.get(0).getTimestamp());
+        assertEquals(Integer.valueOf(STAGE_LIGHT), stages.get(0).getStage());
+        assertEquals((bedTime + 30 * 60) * 1000L, stages.get(1).getTimestamp());
+        assertEquals(Integer.valueOf(STAGE_DEEP), stages.get(1).getStage());
+
+        final XiaomiSleepTimeSample summary = singleSummary();
+        assertEquals(bedTime * 1000L, summary.getTimestamp());
+        assertEquals(Long.valueOf(wakeupTime * 1000L), summary.getWakeupTime());
+        assertEquals(Long.valueOf(bedTime * 1000L), summary.getIntoBedTime());
+        assertTrue(summary.getIsAwake());
+        assertEquals(Integer.valueOf(480), summary.getTotalDuration());
+        assertEquals(Integer.valueOf(240), summary.getLightSleepDuration());
+        assertEquals(Integer.valueOf(90), summary.getDeepSleepDuration());
+        assertEquals(Integer.valueOf(90), summary.getRemSleepDuration());
+        assertEquals(Integer.valueOf(60), summary.getAwakeDuration());
+
+        // One RR packet with three 1 s intervals
+        assertEquals(4, daoSession.getHeartPulseSampleDao().count());
+
+        final String state = persistedState();
+        assertTrue(new SleepDetailsParser().parse(getContext(), gbDevice, sleepFileId(6, bedTime), bytes));
+        assertEquals(state, persistedState());
+    }
+
     private void assertBand10ProSession(final byte[] bytes, final int bedTime, final int wakeupTime, final int goBedTime,
                                         final int stageCount, final long light, final long deep, final long rem,
                                         final long awake) {
