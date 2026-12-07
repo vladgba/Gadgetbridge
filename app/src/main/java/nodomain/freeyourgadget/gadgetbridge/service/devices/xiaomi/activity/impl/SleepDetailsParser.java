@@ -103,7 +103,11 @@ public class SleepDetailsParser extends XiaomiActivityParser {
         final byte[] header = new byte[headerSize];
         buf.get(header);
 
-        final int isAwake = buf.get() & 0xff; // 0/1 - more correctly this would be !isSleepFinish
+        // 0/1 - more correctly this would be !isSleepFinish. In version 6 it is 1 in all 50 Watch S5
+        // files and in all 3 Smart Band 10 Pro files reported, and in 16 of 17 Smart Band 11 files
+        // (naps included). The cause of the one 0 is unknown (maybe a file fetched before the end of
+        // the night), so 0 is still handled as a checkpoint below.
+        final int isAwake = buf.get() & 0xff;
         headerIdx++;
 
         final int bedTime = buf.getInt();
@@ -176,6 +180,9 @@ public class SleepDetailsParser extends XiaomiActivityParser {
             // 24 bytes, always present in version 6. Decoded on other Xiaomi devices (Smart Band 11,
             // Smart Band 10 Pro) as a nightly HRV summary flagged by header bits 8..18. On the Watch S5
             // those bits are clear and the 24 bytes are all zero (50 of 50 files). Not parsed.
+            // Reported on one Smart Band 10 Pro night: the average equals the HRV value the band
+            // shows, and median, P10, P90, max and min are the rounded statistics of the bit 21
+            // series. All zero in its nap and in its night recorded with HRV measurement off.
             if (buf.remaining() < 24) {
                 LOG.warn("Truncated sleep details version 6 extended header");
                 return false;
@@ -393,6 +400,8 @@ public class SleepDetailsParser extends XiaomiActivityParser {
                     // reduce the segment count despite covering a longer duration).
                     // Prefer the snapshot covering the longest duration; if durations are equal, keep
                     // the later packet in the stream as it represents the watch's latest consolidation.
+                    // Empty type 17 packets are ignored: their timestamp can be stale (on a Smart Band
+                    // 10 Pro, the bedtime of the previous night, also in nap files).
                     if (!packetStages.isEmpty()) {
                         final long packetDurationMs = currentTime - (ts * 1000L);
                         final Long previousDurationMs = sessionDurations.get(ts);
