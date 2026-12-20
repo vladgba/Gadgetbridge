@@ -29,6 +29,7 @@ class NotificationAppListAdapter(
     private val onMediaIgnoresListChange: (Boolean) -> Unit,
     private val onCallsIgnoreListChange: (Boolean) -> Unit,
     private val onAppClick: (packageName: String) -> Unit,
+    private val onAppSendToggle: (packageName: String, enabled: Boolean) -> Unit,
 ) : ListAdapter<NotificationAppListItem, RecyclerView.ViewHolder>(DIFF) {
     private val icons = LruCache<String, Drawable>(ICON_CACHE_SIZE)
 
@@ -93,6 +94,8 @@ class NotificationAppListAdapter(
             binding.notificationAppLabel.setText(R.string.notification_apps_all_apps)
             binding.notificationAppPackage.setText(R.string.notification_apps_all_apps_summary)
             bindChips(binding.notificationAppChips, notificationAppChips(context, item.config, true))
+            binding.notificationAppSendSwitch.setOnCheckedChangeListener(null)
+            binding.notificationAppSendSwitch.isVisible = false
             binding.root.setOnClickListener { onAppClick(NotificationAppConfig.ALL_APPS) }
         }
 
@@ -102,6 +105,14 @@ class NotificationAppListAdapter(
             binding.notificationAppLabel.text = item.label
             binding.notificationAppPackage.text = item.packageName
             bindChips(binding.notificationAppChips, notificationAppChips(context, item.config, item.installed))
+            binding.notificationAppSendSwitch.setOnCheckedChangeListener(null)
+            binding.notificationAppSendSwitch.isVisible = true
+            binding.notificationAppSendSwitch.isChecked = item.sendEnabled
+            binding.notificationAppSendSwitch.setOnCheckedChangeListener { _, isChecked ->
+                if (isChecked != item.sendEnabled) {
+                    onAppSendToggle(item.packageName, isChecked)
+                }
+            }
             binding.root.setOnClickListener { onAppClick(item.packageName) }
         }
 

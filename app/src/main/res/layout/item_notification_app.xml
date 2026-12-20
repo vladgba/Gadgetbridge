@@ -65,6 +65,13 @@
                 app:chipSpacingHorizontal="6dp"
                 app:chipSpacingVertical="6dp" />
         </LinearLayout>
+
+        <com.google.android.material.switchmaterial.SwitchMaterial
+            android:id="@+id/notification_app_send_switch"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="12dp"
+            android:contentDescription="@string/notification_apps_send_notifications" />
     </LinearLayout>
 
 </com.google.android.material.card.MaterialCardView>

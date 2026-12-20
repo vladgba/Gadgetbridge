@@ -3142,6 +3142,7 @@
     <string name="notification_apps_reset_all_confirm">Reset the settings of all apps to default? The settings of \"All apps\" and the default action do not change.</string>
     <string name="notification_apps_reset_confirm">Reset the settings of this app to default?</string>
     <string name="notification_apps_save_failed">Cannot save the notification settings</string>
+    <string name="notification_apps_send_notifications">Send notifications</string>
     <string name="notification_apps_chip_always_send">Always send</string>
     <string name="notification_apps_chip_never_send">Never send</string>
     <string name="notification_apps_chip_pebble_always">Pebble: always</string>

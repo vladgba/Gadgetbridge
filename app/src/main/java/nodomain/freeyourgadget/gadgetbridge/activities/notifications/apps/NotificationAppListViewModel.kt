@@ -26,6 +26,7 @@ import nodomain.freeyourgadget.gadgetbridge.GBApplication
 import nodomain.freeyourgadget.gadgetbridge.R
 import nodomain.freeyourgadget.gadgetbridge.externalevents.notifications.apps.NotificationAppConfig
 import nodomain.freeyourgadget.gadgetbridge.externalevents.notifications.apps.NotificationAppRepository
+import nodomain.freeyourgadget.gadgetbridge.externalevents.notifications.apps.NotificationAppSendState
 import nodomain.freeyourgadget.gadgetbridge.externalevents.notifications.apps.NotificationDefaultAction
 import nodomain.freeyourgadget.gadgetbridge.util.NotificationUtils
 import org.slf4j.LoggerFactory
@@ -70,6 +71,7 @@ sealed interface NotificationAppListItem {
         val label: String,
         val installed: Boolean,
         val config: NotificationAppConfig?,
+        val sendEnabled: Boolean,
     ) : NotificationAppListItem {
         override val id: String
             get() = "app_$packageName"
@@ -131,6 +133,19 @@ class NotificationAppListViewModel(application: Application) : AndroidViewModel(
         defaults.update { it?.copy(defaultAction = action) }
     }
 
+    fun setAppSendEnabled(packageName: String, enabled: Boolean) {
+        NotificationAppEditor.update(packageName) { config ->
+            val sendState = if (!enabled) {
+                NotificationAppSendState.NEVER
+            } else if (NotificationAppRepository.getDefaultAction() == NotificationDefaultAction.DO_NOT_SEND) {
+                NotificationAppSendState.ALWAYS
+            } else {
+                NotificationAppSendState.DEFAULT
+            }
+            config.copy(sendState = sendState)
+        }
+    }
+
     fun setMediaIgnoresList(enabled: Boolean) {
         LOG.debug("Storing {} = {}", PREF_MEDIA_IGNORES_LIST, enabled)
         GBApplication.getPrefs().preferences.edit { putBoolean(PREF_MEDIA_IGNORES_LIST, enabled) }
@@ -162,13 +177,27 @@ class NotificationAppListViewModel(application: Application) : AndroidViewModel(
             .filter { !it.isAllApps }
             .map { config ->
                 val app = installedByPackage[config.packageName]
-                NotificationAppListItem.App(config.packageName, app?.label ?: config.packageName, app != null, config)
+                NotificationAppListItem.App(
+                    config.packageName,
+                    app?.label ?: config.packageName,
+                    app != null,
+                    config,
+                    isSendEnabled(config, defaults.defaultAction),
+                )
             }
             .filter { it.matches(query) }
             .sortedWith(byLabel)
         val others = apps
             .filter { it.packageName !in configs && (showSystemApps || !it.system) }
-            .map { NotificationAppListItem.App(it.packageName, it.label, true, null) }
+            .map {
+                NotificationAppListItem.App(
+                    it.packageName,
+                    it.label,
+                    true,
+                    null,
+                    isSendEnabled(null, defaults.defaultAction),
+                )
+            }
             .filter { it.matches(query) }
             .sortedWith(byLabel)
 
@@ -190,6 +219,13 @@ class NotificationAppListViewModel(application: Application) : AndroidViewModel(
 
     private fun NotificationAppListItem.App.matches(query: String): Boolean =
         query.isEmpty() || label.contains(query, ignoreCase = true) || packageName.contains(query, ignoreCase = true)
+
+    internal fun isSendEnabled(config: NotificationAppConfig?, defaultAction: NotificationDefaultAction): Boolean =
+        when (config?.sendState) {
+            NotificationAppSendState.ALWAYS -> true
+            NotificationAppSendState.NEVER -> false
+            else -> defaultAction == NotificationDefaultAction.SEND
+        }
 
     private suspend fun loadInstalledApps(context: Context): List<InstalledApp> = coroutineScope {
         val pm = context.packageManager

@@ -38,6 +38,9 @@ class NotificationAppListActivity : AbstractGBActivity() {
                         .putExtra(NotificationAppSettingsActivity.EXTRA_PACKAGE_NAME, appPackageName)
                 )
             },
+            onAppSendToggle = { appPackageName, enabled ->
+                viewModel.setAppSendEnabled(appPackageName, enabled)
+            },
         )
         binding.notificationAppList.layoutManager = LinearLayoutManager(this)
         binding.notificationAppList.adapter = adapter
